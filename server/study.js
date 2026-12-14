@@ -70,7 +70,7 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch) {
   const windows = new Map();
   return async request => {
     if (request.method!=='POST') return error(405,'Use POST for study requests.');
-    if (request.headers.get('sec-fetch-site')==='cross-site') return error(403,'Open Lingua Gap directly before using AI.');
+    if (request.headers.get('sec-fetch-site')==='cross-site') return error(403,'Open AcadeLingo directly before using AI.');
     if (!request.headers.get('content-type')?.startsWith('application/json')) return error(415,'Send JSON study data.');
     if (Number(request.headers.get('content-length'))>65536) return error(413,'This request is too large.');
     let raw;

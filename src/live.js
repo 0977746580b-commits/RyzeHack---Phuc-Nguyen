@@ -2,7 +2,7 @@ import { chunkPages } from './engine.js';
 import { id } from './store.js';
 
 export async function study(c, payload) {
-  const accessCode = globalThis.sessionStorage?.getItem('lingua-live-code') || undefined;
+  const accessCode = globalThis.sessionStorage?.getItem('acadelingo-live-code') || undefined;
   const response=await fetch('/api/study',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subject:c.subject,preferred:c.preferred,target:c.target,consent:true,accessCode,...payload})});
   const result=await response.json().catch(()=>null);
   if(!response.ok||!result) throw new Error(result?.error||'The study server did not return a result. Check your connection.');

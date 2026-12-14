@@ -1,7 +1,8 @@
 import {DEFAULT_INTERVALS,recordAttempt,termRecord} from './engine.js';
 import {upgradeDemo} from './demo-transition.js';
 import {GAPS,TYPES,TRANSFER_MODES,validThresholds} from './mastery.js';
-const KEY = 'lingua-gap-v2';
+const KEY = 'acadelingo-v2';
+const LEGACY_KEY = 'lingua-gap-v2';
 export const blank = () => ({version:2,profile:{name:'',intervals:[...DEFAULT_INTERVALS]},courses:[],attempts:[],active:null});
 export const id = () => crypto.randomUUID();
 const str = v => typeof v === 'string';
@@ -47,11 +48,11 @@ export function migrateData(data) {
 }
 export function validateBackup(data) {
   const valid = rec(data) && data.version===2 && rec(data.profile) && str(data.profile.name) && list(data.profile.intervals,n=>Number.isInteger(n)&&n>=1&&n<=365) && data.profile.intervals.length===3 && optional(data.profile.mastery,validThresholds) && (str(data.active)||data.active===null) && list(data.courses,c=>fields('id','name','subject','preferred','target','description','objective','confidence')(c) && typeof c.sample==='boolean' && optional(c.objectives,v=>list(v,str)) && list(c.materials,m=>fields('id','title')(m)&&list(m.pages,page)) && list(c.sections,s=>fields('id','title','ref')(s)&&list(s.paragraphs,paragraph)) && list(c.concepts,concept) && list(c.terms,t=>fields('id','original','translation','definition','example','ref')(t)&&review(t.record)) && list(c.questions,question)) && list(data.attempts,a=>fields('courseId','questionId','conceptId','session','mode','question')(a)&&list(a.termIds,str)&&optional(a.assessedTermIds,v=>list(v,str))&&[0,1,2].includes(a.assistance)&&(typeof a.correct==='boolean'||a.correct===null)&&optional(a.skill,skill)&&optional(a.assessmentType,skill)&&optional(a.transferMode,transferMode)&&['language','itemKey','explanation','difficulty'].every(k=>optional(a[k],str))&&optional(a.responseFormat,v=>v==='choice'||v==='writing')&&optional(a.before,snapshot)&&optional(a.after,snapshot)&&optional(a.manual,v=>typeof v==='boolean')&&typeof a.first==='boolean'&&Number.isFinite(a.at)&&optional(a.changes,v=>list(v,fields('termId','term','from','to'))));
-  if (!valid) throw new Error('Choose a compatible Lingua Gap v2 backup.');
+  if (!valid) throw new Error('Choose a compatible AcadeLingo v2 backup.');
   return migrateData(data);
 }
 export function load() {
-  try { const raw=localStorage.getItem(KEY);return raw?validateBackup(JSON.parse(raw)):blank(); }
+  try { const raw=localStorage.getItem(KEY) ?? localStorage.getItem(LEGACY_KEY);return raw?validateBackup(JSON.parse(raw)):blank(); }
   catch { return blank(); }
 }
 export function save(data) {

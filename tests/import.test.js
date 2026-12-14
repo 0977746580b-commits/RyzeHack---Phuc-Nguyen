@@ -9,7 +9,7 @@ test('material workflow keeps originals and reuses a validated batch after a rec
   const c={subject:'Literature',preferred:'English',target:'Japanese',terms:[]};
   const read=[];
   const descriptor=Object.getOwnPropertyDescriptor(globalThis,'sessionStorage');
-  Object.defineProperty(globalThis,'sessionStorage',{configurable:true,value:{getItem:k=>k==='lingua-live-code'?'secret-code':null}});
+  Object.defineProperty(globalThis,'sessionStorage',{configurable:true,value:{getItem:k=>k==='acadelingo-live-code'?'secret-code':null}});
   t.after(()=>descriptor?Object.defineProperty(globalThis,'sessionStorage',descriptor):delete globalThis.sessionStorage);
   t.mock.method(globalThis,'fetch',async (_,req)=>{
     const input=JSON.parse(req.body);

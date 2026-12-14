@@ -1,6 +1,6 @@
-# Lingua Gap
+# AcadeLingo
 
-**Learn beyond language barriers.** Learn the subject. Bridge the language. Study independently. Lingua Gap is an Accessible Education hackathon MVP for studying academic material in a new language without assuming that a language barrier is a knowledge gap.
+**Learn beyond language barriers.** Learn the subject. Bridge the language. Study independently. AcadeLingo is an Accessible Education hackathon MVP for studying academic material in a new language without assuming that a language barrier is a knowledge gap.
 
 ## Run locally on Windows
 
