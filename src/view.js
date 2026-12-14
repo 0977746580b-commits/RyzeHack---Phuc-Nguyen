@@ -1,5 +1,6 @@
 import {MIN_EVIDENCE,metrics,termRecord} from './engine.js';
-const icons=import.meta.glob('./icons/*.svg',{eager:true,query:'?raw',import:'default'});
+let icons={};
+try{icons=import.meta.glob('./icons/*.svg',{eager:true,query:'?raw',import:'default'});}catch{icons={};}
 export const icon = name => icons[`./icons/${name}.svg`]?.replace('<svg','<svg aria-hidden="true" focusable="false"')||'';
 export const e = value => String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 export const pct = num => num===null?'—':`${Math.round(num*100)}%`;
