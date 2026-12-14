@@ -7,29 +7,98 @@ const tracks=['Not assessed','Needs support','Developing','Demonstrated'];
 const evidenceLabel=m=>`${m.correct}/${m.total} unassisted correct across ${m.sessions} ${m.sessions===1?'round':'rounds'}`;
 const track=m=>`<strong>${m.status}</strong><small>${evidenceLabel(m)}</small>`;
 const scope = row => `data-id="${e(row.id)}"`;
-export function pathCard(c,row){
-  if(!row)return '';
-  const reason = row.gap==='Knowledge Gap'&&row.literacy.status==='Demonstrated'?'Target-language recognition and comprehension are stronger than preferred-language concept application. Recognition does not establish understanding.':row.gap==='Insufficient Evidence'?'The two tracks don’t yet show a stable pattern. Collect more distinct answers across rounds.':`Preferred-language concept work is ${row.knowledge.status.toLowerCase()}; target-language work is ${row.language.status.toLowerCase()}.`;
-  return `<section class="surface block path-card"><div><p class="card-meta">Personalized Learning Path</p><h2>${row.route.name}</h2><p><b>${row.gap}:</b> ${reason}</p><p class="muted">Concept: ${evidenceLabel(row.knowledge)}. Language: ${evidenceLabel(row.language)}.</p><dl class="path-details"><div><dt>Concept</dt><dd ${lang(c.preferred)}>${e(row.preferredTitle)}</dd></div><div><dt>Next activity</dt><dd>${row.route.activity}</dd></div><div><dt>Scope</dt><dd>${row.gap==='Insufficient Evidence'?'Up to five questions this round.':row.gap==='Independent'?'Up to three new target-language tasks.':`One concept, ${row.termIds.length} linked terms, and a short practice round.`}</dd></div><div><dt>Learning objective</dt><dd>${row.route.objective}</dd></div></dl></div><div class="actions">${act('continue-path','Continue','primary','arrow-right',scope(row))}</div></section>`;
+
+export function gapReason(row) {
+  if (!row) return '';
+  if (row.gap === 'Knowledge Gap' && row.literacy.status === 'Demonstrated') {
+    return 'Target-language recognition is stronger than preferred-language concept application. Recognition alone does not establish understanding.';
+  }
+  if (row.gap === 'Insufficient Evidence') {
+    return 'The two tracks do not yet show a stable pattern. Collect distinct unassisted answers across at least two rounds.';
+  }
+  if (row.gap === 'Language Gap') {
+    return 'You understand the core concept in your preferred language, while target-language work still needs support.';
+  }
+  if (row.gap === 'Dual Gap') {
+    return 'Both the underlying concept and target-language expression need step-by-step practice.';
+  }
+  return 'Both preferred-language concept understanding and target-language application are demonstrated.';
 }
+
 export function masteryMap(c,rows,filters){
   const matching=rows.filter(r=>(!filters.gap||r.gap===filters.gap)&&(!filters.knowledge||r.knowledge.status===filters.knowledge)&&(!filters.language||r.language.status===filters.language));
-  return `<section class="surface block mastery-map"><h2>Dual Mastery Map</h2><p class="muted">Concept and language are assessed separately. Classifications are provisional; assisted answers don’t count toward either track.</p>${rows.length?`<div class="mastery-filters">${choice('gap','Provisional barrier',GAPS,filters.gap)}${choice('knowledge','Concept mastery',tracks,filters.knowledge)}${choice('language','Language mastery',tracks,filters.language)}</div>`:''}${matching.length?`<div class="mastery-rows">${matching.map(row=>`<article class="mastery-row"><div class="mastery-name"><h3 ${lang(c.preferred)}>${e(row.preferredTitle)}</h3>${row.targetTitle?`<p ${lang(c.target)}>${e(row.targetTitle)}</p>`:''}<span class="tag gap">${row.gap}</span><small>Next: ${row.route.name}</small></div><dl class="mastery-tracks"><div><dt>Concept Mastery</dt><dd>${track(row.knowledge)}</dd></div><div><dt>Language Mastery</dt><dd>${track(row.language)}</dd></div></dl><div class="mastery-actions">${act('diagnose-concept','Assess','secondary','',scope(row))}${act('continue-path','Continue','text','',scope(row))}</div>${row.lastAssessment||row.sourceRefs.length?`<details><summary>Evidence details</summary><p>Most recent assessment: ${date(row.lastAssessment)}. Assisted practice: ${row.assisted}. Transfer responses: ${row.transferHistory.length}.</p><p dir="auto">Source: ${e(row.sourceRefs.join('; ')||'Not recorded')}${row.prerequisiteIds.length?` · Prerequisites: ${e(row.prerequisiteIds.map(id=>c.concepts.find(x=>x.id===id)?.preferredTitle||c.concepts.find(x=>x.id===id)?.title).filter(Boolean).join(', '))}`:''}</p>${row.transferHistory.length?act('review-transfer','View latest transfer report','text','',scope(row)):''}</details>`:''}</article>`).join('')}</div>`:`<p class="muted">${rows.length?'No concepts match your filters.':'No concepts yet. Generate learning aids from course material or open a sample.'}</p>`}</section>`;
+  return `<section class="surface block mastery-map"><div class="section-head"><div><h2>Dual Mastery Map · ${e(c.name)}</h2><p>Concept and target-language mastery are tracked separately. Assisted answers never count toward mastery.</p></div></div>${rows.length?`<div class="mastery-filters">${choice('gap','Provisional barrier',GAPS,filters.gap)}${choice('knowledge','Concept mastery',tracks,filters.knowledge)}${choice('language','Language mastery',tracks,filters.language)}</div>`:''}${matching.length?`<div class="mastery-rows">${matching.map(row=>`<article class="mastery-row"><div class="mastery-name"><h3 ${lang(c.preferred)}>${e(row.preferredTitle)}</h3>${row.targetTitle?`<p ${lang(c.target)}>${e(row.targetTitle)}</p>`:''}<span class="tag gap">${row.gap}</span><small>Route: ${row.route.name}</small></div><dl class="mastery-tracks"><div><dt>Concept Mastery</dt><dd>${track(row.knowledge)}</dd></div><div><dt>Language Mastery</dt><dd>${track(row.language)}</dd></div></dl><div class="mastery-actions">${act('diagnose-concept','Diagnose','secondary','',scope(row))}${act('continue-path','Learn','text','',scope(row))}</div>${row.lastAssessment||row.sourceRefs.length?`<details><summary>Evidence details</summary><p>Most recent assessment: ${date(row.lastAssessment)}. Assisted practice: ${row.assisted}. Transfer responses: ${row.transferHistory.length}.</p><p dir="auto">Source: ${e(row.sourceRefs.join('; ')||'Not recorded')}${row.prerequisiteIds.length?` · Prerequisites: ${e(row.prerequisiteIds.map(id=>c.concepts.find(x=>x.id===id)?.preferredTitle||c.concepts.find(x=>x.id===id)?.title).filter(Boolean).join(', '))}`:''}</p>${row.transferHistory.length?act('review-transfer','View latest transfer report','text','',scope(row)):''}</details>`:''}</article>`).join('')}</div>`:`<p class="muted">${rows.length?'No concepts match your filters.':'No concepts yet. Generate learning aids from course material or open a sample.'}</p>`}</section>`;
 }
-export function readinessView(rows,history){
+
+export function readinessView(rows,history,courseName=''){
   const r=readiness(rows);
   const m=metrics(history);
-  return `<section class="surface block readiness"><h2>Academic Readiness</h2><p>${r.assessed} of ${r.total} concepts have assessment evidence. Target-language application demonstrated for ${r.application}; both tracks demonstrated for ${r.independent}.</p><ul class="readiness-list">${[[r.language,'Language Gap'],[r.knowledge,'Knowledge Gap'],[r.dual,'Dual Gap'],[r.insufficient,'Insufficient Evidence']].map(([n,label])=>`<li><strong>${n}</strong> ${label}</li>`).join('')}</ul><p>Target independent accuracy: ${metricPct(m.independent,m.independentN)} (${m.independentCorrect}/${m.independentN}, n=${m.independentN}). Preferred concept accuracy: ${metricPct(m.conceptAccuracy,m.conceptN)} (${m.conceptCorrect}/${m.conceptN}, n=${m.conceptN}).</p><p>Target translation reliance: ${metricPct(m.reliance,m.relianceN)} (${m.assistedFirstN}/${m.relianceN} eligible target first attempts, n=${m.relianceN}). Independent transfer accuracy: ${metricPct(m.transferAccuracy,m.transferN)} (${m.transferCorrect}/${m.transferN}, n=${m.transferN}).</p><p class="muted">Repeated practice: ${m.repeatedN} · Assisted target attempts (all): ${m.assistedTotalN}${m.uncertainN?` · Uncertain writing: ${m.uncertainN}`:''}. These are course-level observations, not a score, certification, or measure of long-term retention.</p></section>`;
+  return `<section class="surface block readiness"><h2>Academic Readiness${courseName?` · ${e(courseName)}`:''}</h2><p>${r.assessed} of ${r.total} concepts have assessment evidence. Target-language application demonstrated for ${r.application}; both tracks demonstrated for ${r.independent}.</p><ul class="readiness-list">${[[r.language,'Language Gap'],[r.knowledge,'Knowledge Gap'],[r.dual,'Dual Gap'],[r.insufficient,'Insufficient Evidence']].map(([n,label])=>`<li><strong>${n}</strong> ${label}</li>`).join('')}</ul><details class="details-inline"><summary>Course accuracy &amp; reliance details</summary><p>Target independent accuracy: ${metricPct(m.independent,m.independentN)} (${m.independentCorrect}/${m.independentN}, n=${m.independentN}). Preferred concept accuracy: ${metricPct(m.conceptAccuracy,m.conceptN)} (${m.conceptCorrect}/${m.conceptN}, n=${m.conceptN}).</p><p>Target translation reliance: ${metricPct(m.reliance,m.relianceN)} (${m.assistedFirstN}/${m.relianceN} eligible target first attempts, n=${m.relianceN}). Independent transfer accuracy: ${metricPct(m.transferAccuracy,m.transferN)} (${m.transferCorrect}/${m.transferN}, n=${m.transferN}).</p><p class="muted">Repeated practice: ${m.repeatedN} · Assisted target attempts (all): ${m.assistedTotalN}${m.uncertainN?` · Uncertain writing: ${m.uncertainN}`:''}. These are course-level observations, not a score, certification, or measure of long-term retention.</p></details></section>`;
 }
-export function transferPicker(c,row,selected,written=false,rows=[row]){
+
+export function transferConfig(c,row,selected,written=false,rows=[row],hasBaseline=true){
   if(!row)return '';
-  return `<section class="surface block"><h2>Cross-Language Transfer Test</h2><p>Check the concept in your preferred language, compare target-language work, then try a fresh target-language task after focused practice.</p><div class="actions"><label>Concept<select data-change="transfer-concept">${rows.map(item=>`<option ${lang(c.preferred)} value="${e(item.id)}" ${item.id===row.id?'selected':''}>${e(item.preferredTitle)}</option>`).join('')}</select></label><label>Transfer task<select data-change="transfer-mode">${Object.entries(TRANSFER_MODES).map(([key,label])=>`<option value="${key}" ${key===selected?'selected':''}>${label}</option>`).join('')}</select></label><label class="check"><input type="checkbox" data-change="transfer-written" ${written?'checked':''}> Include short writing if available</label>${act('diagnose-concept','Start with assessment','secondary','flask-conical',scope(row))}${act('transfer-start','Try fresh transfer task','primary','arrow-right',scope(row))}</div></section>`;
+  const modeLabel=TRANSFER_MODES[selected]||TRANSFER_MODES.application;
+  return `<section class="surface lab-intro transfer-setup">
+    <p class="card-meta">Stage 3 · Transfer</p>
+    <h2>Test independent transfer</h2>
+    <p>Check whether you can apply the concept in <bdi>${e(c.target)}</bdi> on fresh tasks without relying on inline translation.</p>
+    <div class="lab-controls">
+      <label>Concept<select data-change="transfer-concept">${rows.map(item=>`<option ${lang(c.preferred)} value="${e(item.id)}" ${item.id===row.id?'selected':''}>${e(item.preferredTitle)}</option>`).join('')}</select></label>
+      <div class="mode-pill"><span>Transfer mode</span><strong>${e(modeLabel)}${written?' · Short writing enabled':''}</strong></div>
+    </div>
+    <details class="customize-box">
+      <summary>Customize assessment</summary>
+      <div class="customize-fields">
+        <label>Transfer mode<select data-change="transfer-mode">${Object.entries(TRANSFER_MODES).map(([key,label])=>`<option value="${key}" ${key===selected?'selected':''}>${e(label)}</option>`).join('')}</select></label>
+        <label class="check"><input type="checkbox" data-change="transfer-written" ${written?'checked':''}> Include short writing if available</label>
+      </div>
+    </details>
+    ${!hasBaseline?'<p class="muted">Diagnostic baseline not yet recorded for this concept. Starting will open Diagnose first to check your starting point.</p>':''}
+    <div class="actions">${act('transfer-start','Start transfer test','primary','arrow-right',scope(row))}</div>
+  </section>`;
 }
+
 export function transferSummary(c,row,attempts,history){
-  const t=transferReport(attempts,history);const first=attempts[0]?.before,last=attempts.at(-1)?.after;
+  const t=transferReport(attempts,history);
+  const first=attempts[0]?.before,last=attempts.at(-1)?.after;
   const stats=(v)=>`${v.filter(a=>a.correct).length}/${v.length}`;
   const independentN=attempts.filter(a=>!a.assistance&&a.first&&typeof a.correct==='boolean').length;
   const assistedN=attempts.filter(a=>a.assistance>0&&typeof a.correct==='boolean').length;
   const tracks=[['knowledge','Concept Mastery'],['language','Language Mastery'],['gap','Provisional barrier']];
-  return `<div class="transfer-summary">${row?`<p>Concept assessed: <bdi ${lang(c.preferred)}>${e(row.preferredTitle)}</bdi></p>`:''}<p><strong>${TRANSFER_MODES[attempts[0]?.transferMode]||'Transfer task'}</strong> in <bdi>${e(c.target)}</bdi></p><p>Independent first answers: ${t.independentCorrect}/${independentN} correct. Assisted answers: ${t.assistedCorrect}/${assistedN} correct. Uncertain: ${t.uncertain}. Incorrect: ${t.incorrect}.</p><p class="muted">Support requested: ${t.assistance[0]} none, ${t.assistance[1]} key terms, ${t.assistance[2]} full translation.</p>${t.baseline.length&&t.later.length?`<p>Comparable application items at the same difficulty: ${stats(t.baseline)} initially, ${stats(t.later)} on fresh items. Small samples don’t establish improvement or retention.</p>`:'<p>No matched baseline for this task and difficulty. This is an immediate result, not evidence of long-term retention.</p>'}${first&&last?`<ul>${tracks.map(([k,label])=>`<li>${label}: ${e(first[k])}${first[k]!==last[k]?` → ${e(last[k])}`:' (unchanged)'}</li>`).join('')}</ul>`:''}${row?`<p><strong>Current barrier:</strong> ${row.gap==='Independent'?'None observed in the assessed work':row.gap}.</p><p><strong>Concept:</strong> ${row.knowledge.status}. <strong>Target language:</strong> ${row.language.status}.</p><p><strong>Next activity:</strong> ${row.route.activity}</p>`:''}</div>`;
+  const langBarrier = row
+    ? (row.language.status==='Demonstrated' && t.assistance[1]+t.assistance[2]===0
+        ? 'None observed in the assessed target-language items.'
+        : row.language.status==='Demonstrated'
+          ? `Target mastery demonstrated, though translation support was requested (${t.assistance[1]} key terms, ${t.assistance[2]} full translation).`
+          : `${row.language.status} (${row.language.correct}/${row.language.total} unassisted target-language items).`)
+    : 'Not enough evidence yet.';
+  const conceptBarrier = row
+    ? (row.knowledge.status==='Demonstrated'
+        ? `Concept understood in ${e(c.preferred)} (${row.knowledge.correct}/${row.knowledge.total} unassisted).`
+        : `${row.knowledge.status} in ${e(c.preferred)} (${row.knowledge.correct}/${row.knowledge.total} unassisted).`)
+    : 'Not enough evidence yet.';
+  const nextStep = row
+    ? (row.gap==='Independent'
+        ? 'Concept and target-language transfer are demonstrated. Choose another concept or explore Academic Reading.'
+        : row.route.activity)
+    : 'Complete a diagnostic round to choose the next learning route.';
+
+  return {
+    summaryHtml: `<div class="transfer-summary">
+      ${row?`<p class="muted">Concept assessed: <bdi ${lang(c.preferred)}>${e(row.preferredTitle)}</bdi> · <strong>${e(TRANSFER_MODES[attempts[0]?.transferMode]||'Concept application')}</strong> in <bdi>${e(c.target)}</bdi></p>`:''}
+      <dl class="summary-grid">
+        <div><dt>Independent correct</dt><dd>${t.independentCorrect}/${independentN}${t.uncertain?` · ${t.uncertain} uncertain`:''}</dd></div>
+        <div><dt>Assisted responses</dt><dd>${t.assistedCorrect}/${assistedN}${assistedN?` (${t.assistance[1]} key terms, ${t.assistance[2]} full)`:''}</dd></div>
+        <div><dt>Remaining language barriers</dt><dd>${langBarrier}</dd></div>
+        <div><dt>Remaining conceptual barriers</dt><dd>${conceptBarrier}</dd></div>
+      </dl>
+      <p class="next-action-note"><strong>Recommended next action:</strong> ${e(nextStep)}</p>
+    </div>`,
+    evidenceHtml: `<div class="transfer-evidence">
+      <p class="muted">Support requested: ${t.assistance[0]} unassisted, ${t.assistance[1]} key terms, ${t.assistance[2]} full translation. Incorrect: ${t.incorrect}.</p>
+      ${t.baseline.length&&t.later.length?`<p>Comparable application items at the same difficulty: ${stats(t.baseline)} initially, ${stats(t.later)} on fresh items. Small samples do not establish long-term retention.</p>`:'<p class="muted">No matched baseline for this task and difficulty. This is an immediate result, not evidence of long-term retention.</p>'}
+      ${first&&last?`<ul>${tracks.map(([k,label])=>`<li>${label}: ${e(first[k])}${first[k]!==last[k]?` → ${e(last[k])}`:' (unchanged)'}</li>`).join('')}</ul>`:''}
+    </div>`,
+  };
 }
