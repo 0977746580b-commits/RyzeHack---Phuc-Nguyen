@@ -1,7 +1,23 @@
-import { formats, reqSchema, studyInstructions, validateStudyOutput } from './study-contract.js';
+import { reqSchema, studyFormat, studyInstructions, validateStudyOutput } from './study-contract.js';
 import { withLookupSource } from './glossary-contract.js';
+import {
+  assessPace,
+  assessTokenBudget,
+  clampSafetyMargin,
+  encodeRateStateHeader,
+  estimateStudyRequestTokenBreakdown,
+  estimateStudyRequestTokens,
+  paceDelayMs,
+  parseDurationMs,
+} from '../shared/study-pacing.js';
 
-const outputCaps={analyze:16000,questions:8000,feedback:1800,lookup:1100,vocabulary:650};
+export { estimateStudyRequestTokens, paceDelayMs, parseDurationMs };
+
+const outputCaps={analyze:16000,analyze_core:6000,analyze_practice:8000,questions:8000,feedback:1800,lookup:1100,vocabulary:650};
+// Groq free tier enforces an 8,000 TPM ceiling on gpt-oss-120b; keep output caps and reasoning effort within it.
+const groqOutputCaps={analyze:4200,analyze_core:2600,analyze_practice:3000,questions:3000,feedback:1200,lookup:1100,vocabulary:650};
+const gptOssModelPattern=/^openai\/gpt-oss-/i;
+const groqReasoningOps=new Set(['analyze','analyze_core','analyze_practice','questions']);
 const openAIBase='https://api.openai.com/v1';
 const groqBase='https://api.groq.com/openai/v1';
 const defaultOpenAIModel='gpt-4.1-mini';
@@ -15,8 +31,48 @@ function studyProvider(env){
   return {url:`${base}/responses`,groq,model};
 }
 const stopped=cause=>cause?.name==='TimeoutError'||cause?.name==='AbortError';
+const isPayloadOrContextLimitError=providerError=>providerError?.code==='context_length_exceeded'||providerError?.code==='request_too_large';
+const isRateLimitError=(status,providerError)=>!isPayloadOrContextLimitError(providerError)&&(
+  status===429&&providerError?.code!=='insufficient_quota'
+  ||status===413&&(
+    providerError?.code==='rate_limit_exceeded'
+    ||providerError?.code==='rate_limit_reached'
+    ||providerError?.type==='rate_limit_error'
+    ||providerError?.type==='tokens'
+    ||providerError?.type==='requests'
+  )
+);
 
-function error(status,message,code) { return new Response(JSON.stringify({error:message,...(code?{code}:{})}),{status,headers:{'content-type':'application/json','cache-control':'no-store'}}); }
+function estimateRequestTokenPlan(input,providerInput,instructions,format,maxOutputTokens,groq,safetyMargin){
+  const current=estimateStudyRequestTokenBreakdown({instructions,inputPayload:providerInput,formatSchema:format,maxOutputTokens,safetyMargin});
+  if(input.operation==='analyze_core'){
+    const diagSample={...input,operation:'questions',mode:'diagnostic',concepts:[{id:'c1',title:'Concept'}],terms:[],avoid:[]};
+    const {strict:_s,...diagFmt}=studyFormat(diagSample);
+    const next=estimateStudyRequestTokenBreakdown({
+      instructions:studyInstructions(diagSample),
+      inputPayload:diagSample,
+      formatSchema:groq?diagFmt:studyFormat(diagSample),
+      maxOutputTokens:groq?groqOutputCaps.questions:outputCaps.questions,
+      safetyMargin,
+    });
+    return {current,next,requiredTokens:Math.max(current.totalTokens,next.totalTokens)};
+  }
+  if(input.operation==='questions'&&input.mode==='diagnostic'){
+    const practiceSample={...input,operation:'analyze_practice',concepts:input.concepts,terms:input.terms,avoid:[]};
+    const {strict:_s,...practiceFmt}=studyFormat(practiceSample);
+    const next=estimateStudyRequestTokenBreakdown({
+      instructions:studyInstructions(practiceSample),
+      inputPayload:practiceSample,
+      formatSchema:groq?practiceFmt:studyFormat(practiceSample),
+      maxOutputTokens:groq?groqOutputCaps.analyze_practice:outputCaps.analyze_practice,
+      safetyMargin,
+    });
+    return {current,next,requiredTokens:Math.max(current.totalTokens,next.totalTokens)};
+  }
+  return {current,next:current,requiredTokens:current.totalTokens};
+}
+
+function error(status,message,code,extraHeaders={}) { return new Response(JSON.stringify({error:message,...(code?{code}:{})}),{status,headers:{'content-type':'application/json','cache-control':'no-store',...extraHeaders}}); }
 function sameOrigin(request){
   const origin=request.headers.get('origin');
   if(!origin)return true;
@@ -40,6 +96,7 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
   };
   // Best-effort per-instance limit. A public deployment should also configure platform rate limits and provider spend caps.
   const windows = new Map();
+  const observedTokenLimits = new Map();
   return async request => {
     if (request.method!=='POST') return error(405,'Use POST for study requests.');
     if (request.headers.get('sec-fetch-site')==='cross-site' || !sameOrigin(request)) return error(403,'Open AcadeLingo directly before using AI.');
@@ -75,15 +132,47 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
     try {
       const {segmentId:_segment,sourceRef:_ref,...lookupInput}=input;
       const providerInput=input.operation==='lookup'?lookupInput:input;
-      const format=formats[input.operation];
+      const format=studyFormat(input);
       const {strict:_strict,...groqFormat}=format;
+      const maxOutputTokens=providerConfig.groq?groqOutputCaps[input.operation]:outputCaps[input.operation];
+      const safetyMargin=clampSafetyMargin(env.AI_PACE_SAFETY_MARGIN);
+      const instructions=studyInstructions(input);
+      const activeFormat=providerConfig.groq?groqFormat:format;
+      const tokenPlan=estimateRequestTokenPlan(input,providerInput,instructions,activeFormat,maxOutputTokens,providerConfig.groq,safetyMargin);
+      const requiredTokens=tokenPlan.requiredTokens;
+      const limitKey=`${providerConfig.url}|${providerConfig.model}`;
+      const observedLimit=providerConfig.groq?observedTokenLimits.get(limitKey)??null:null;
+      if(observedLimit!==null){
+        const preBudget=assessTokenBudget({requiredTokens:tokenPlan.current.totalTokens,limitTokens:observedLimit});
+        if(preBudget.impossible){
+          reportStudyFailure({
+            operation:input.operation,
+            failureStage:'token_limit_exceeded',
+            provider:'groq',
+            model:providerConfig.model,
+            tokenBudget:{
+              requiredTokens:tokenPlan.current.totalTokens,
+              inputTokens:tokenPlan.current.inputTokens,
+              outputTokens:tokenPlan.current.outputTokens,
+              limitTokens:observedLimit,
+            },
+          });
+          return error(
+            422,
+            'This excerpt requires too many tokens for a single AI request under the provider token limit. Split it into smaller sections and try again.',
+            'token_limit_exceeded',
+            {'x-study-pace-status':'exceeds_limit'},
+          );
+        }
+      }
+      const reasoning=providerConfig.groq&&gptOssModelPattern.test(providerConfig.model)&&groqReasoningOps.has(input.operation)?{reasoning:{effort:'low'}}:{};
       // Groq's beta guide omits strict and lists store as unsupported. Keep the same schema and local validation.
       const response=await send(providerConfig.url,{
         method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${apiKey}`},
         signal:AbortSignal.timeout(['lookup','vocabulary'].includes(input.operation)?30000:95000),redirect:'error',
-        body:JSON.stringify({model:providerConfig.model,...(providerConfig.groq?{}:{store:false}),
-          max_output_tokens:outputCaps[input.operation],
-          text:{format:providerConfig.groq?groqFormat:format},instructions:studyInstructions(input),input:JSON.stringify(providerInput)})
+        body:JSON.stringify({model:providerConfig.model,...(providerConfig.groq?{}:{store:false}),...reasoning,
+          max_output_tokens:maxOutputTokens,
+          text:{format:activeFormat},instructions,input:JSON.stringify(providerInput)})
       });
       let provider;
       try {
@@ -95,10 +184,60 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
           catch { /* Diagnostics must not affect the client response. */ }
         }
       }
+      const quota=response.status===429 && provider?.error?.code==='insufficient_quota';
+      const payloadOrContextLimit=!response.ok && isPayloadOrContextLimitError(provider?.error);
+      const rateLimited=!quota && isRateLimitError(response.status,provider?.error);
+      let currentPace={delayMs:0,impossible:false,budget:{limitTokens:null,remainingTokens:null}};
+      let nextPace={delayMs:0,impossible:false,budget:{limitTokens:null,remainingTokens:null}};
+      let rateState='';
+      if(providerConfig.groq){
+        currentPace=assessPace(response.headers,{requiredTokens:tokenPlan.current.totalTokens,safetyMargin:1,isRateLimitStatus:rateLimited});
+        nextPace=assessPace(response.headers,{requiredTokens,safetyMargin:1,isRateLimitStatus:rateLimited});
+        if(Number.isInteger(currentPace.budget.limitTokens)&&currentPace.budget.limitTokens>0){
+          if(observedTokenLimits.size>=32&&!observedTokenLimits.has(limitKey)){
+            observedTokenLimits.delete(observedTokenLimits.keys().next().value);
+          }
+          observedTokenLimits.set(limitKey,currentPace.budget.limitTokens);
+        }
+        rateState=encodeRateStateHeader(response.headers);
+      }else if(!response.ok&&(rateLimited||response.status===413&&!payloadOrContextLimit)&&response.headers.has('x-ratelimit-limit-tokens')){
+        currentPace=assessPace(response.headers,{requiredTokens:tokenPlan.current.totalTokens,safetyMargin:1,isRateLimitStatus:rateLimited});
+      }
+      const impossibleDemand=!response.ok&&!payloadOrContextLimit&&(rateLimited||response.status===413&&provider?.error?.type!=='invalid_request_error')&&currentPace.impossible;
+      const paceHeaders=providerConfig.groq?{
+        ...(impossibleDemand||nextPace.impossible?{'x-study-pace-status':'exceeds_limit'}:{}),
+        ...(!impossibleDemand&&nextPace.delayMs>0?{'x-study-pace-ms':String(nextPace.delayMs)}:{}),
+        ...(rateState?{'x-study-rate-state':rateState}:{}),
+      }:(impossibleDemand?{'x-study-pace-status':'exceeds_limit'}:{});
+      if(impossibleDemand){
+        reportStudyFailure({
+          operation:input.operation,
+          failureStage:'token_limit_exceeded',
+          provider:providerConfig.groq?'groq':'openai',
+          model:providerConfig.model,
+          providerHttpStatus:response.status,
+          headers:response.headers,
+          errorCode:provider?.error?.code,
+          errorType:provider?.error?.type,
+          tokenBudget:{
+            requiredTokens:tokenPlan.current.totalTokens,
+            inputTokens:tokenPlan.current.inputTokens,
+            outputTokens:tokenPlan.current.outputTokens,
+            limitTokens:currentPace.budget.limitTokens,
+            remainingTokens:currentPace.budget.remainingTokens,
+          },
+        });
+        return error(
+          422,
+          'This excerpt requires too many tokens for a single AI request under the provider token limit. Split it into smaller sections and try again.',
+          'token_limit_exceeded',
+          paceHeaders,
+        );
+      }
       if(!response.ok){
         reportStudyFailure({
           operation:input.operation,
-          failureStage:'provider_http',
+          failureStage:rateLimited?'provider_rate_limit':'provider_http',
           provider:providerConfig.groq?'groq':'openai',
           model:providerConfig.model,
           providerHttpStatus:response.status,
@@ -107,14 +246,53 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
           errorType:provider?.error?.type,
         });
       }
-      if(response.status===429 && provider?.error?.code==='insufficient_quota') return error(503,'Live AI API quota is unavailable. Check API billing or try a sample course.','provider_quota');
-      if(response.status===429) return error(429,'The AI provider is busy. Wait a moment and retry.','provider_rate_limit');
-      if([401,403,404].includes(response.status)) return error(503,'Live AI credentials or model access are unavailable. Check the server configuration or try a sample course.','provider_access');
-      if(!response.ok) return error(502,'Live AI could not complete this request. Check the server configuration or try again.','provider_http');
+      if(quota) return error(503,'Live AI API quota is unavailable. Check API billing or try a sample course.','provider_quota',paceHeaders);
+      if(rateLimited) return error(429,'The AI provider is busy. Wait a moment and retry.','provider_rate_limit',paceHeaders);
+      if([401,403,404].includes(response.status)) return error(503,'Live AI credentials or model access are unavailable. Check the server configuration or try a sample course.','provider_access',paceHeaders);
+      if(!response.ok) return error(502,'Live AI could not complete this request. Check the server configuration or try again.','provider_http',paceHeaders);
       const parts=Array.isArray(provider?.output)?provider.output.flatMap(item=>item?.type==='message'&&Array.isArray(item.content)?item.content:[]):[];
-      if(parts.some(b=>b?.type==='refusal')||provider?.incomplete_details?.reason==='content_filter') return error(422,'The AI provider could not process this material. Try a different excerpt.','provider_refusal');
-      if(provider?.status==='incomplete'&&provider.incomplete_details?.reason==='max_output_tokens') return error(422,'The material produced too much output. Try a shorter excerpt.','provider_output_limit');
-      if(provider?.status!=='completed') return error(502,'The AI did not complete this study request. Try again.','provider_incomplete');
+      if(parts.some(b=>b?.type==='refusal')||provider?.incomplete_details?.reason==='content_filter'){
+        reportStudyFailure({
+          operation:input.operation,
+          failureStage:'provider_refusal',
+          provider:providerConfig.groq?'groq':'openai',
+          model:providerConfig.model,
+          providerHttpStatus:response.status,
+          headers:response.headers,
+          providerStatus:provider?.status,
+          incompleteReason:provider?.incomplete_details?.reason,
+          usage:provider?.usage,
+        });
+        return error(422,'The AI provider could not process this material. Try a different excerpt.','provider_refusal',paceHeaders);
+      }
+      if(provider?.status==='incomplete'&&provider.incomplete_details?.reason==='max_output_tokens'){
+        reportStudyFailure({
+          operation:input.operation,
+          failureStage:'provider_output_limit',
+          provider:providerConfig.groq?'groq':'openai',
+          model:providerConfig.model,
+          providerHttpStatus:response.status,
+          headers:response.headers,
+          providerStatus:provider.status,
+          incompleteReason:provider.incomplete_details.reason,
+          usage:provider?.usage,
+        });
+        return error(422,'The material produced too much output. Try a shorter excerpt.','provider_output_limit',paceHeaders);
+      }
+      if(provider?.status!=='completed'){
+        reportStudyFailure({
+          operation:input.operation,
+          failureStage:'provider_incomplete',
+          provider:providerConfig.groq?'groq':'openai',
+          model:providerConfig.model,
+          providerHttpStatus:response.status,
+          headers:response.headers,
+          providerStatus:provider?.status,
+          incompleteReason:provider?.incomplete_details?.reason,
+          usage:provider?.usage,
+        });
+        return error(502,'The AI did not complete this study request. Try again.','provider_incomplete',paceHeaders);
+      }
       const content=parts.filter(b=>b?.type==='output_text'&&typeof b.text==='string').map(b=>b.text).join('');
       const output=validateStudyOutput(content,input);
       if(!output.ok){
@@ -128,6 +306,7 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
           model:providerConfig.model,
           providerHttpStatus:response.status,
           headers:response.headers,
+          usage:provider?.usage,
         });
         if(onLookupRejection&&input.operation==='lookup'){
           const diagnostic=output.diagnostic??(output.kind==='schema'
@@ -135,12 +314,13 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
             :{ruleId:'lookup_output_json',field:'response',category:'output_json'});
           reportLookupRejection(diagnostic);
         }
-        if(output.kind==='json')return error(502,'The AI returned unreadable study material. Try again.','output_json');
-        if(output.kind==='schema')return error(502,'The AI returned material in an unexpected format. Try again.','output_schema');
-        return error(502,'The AI returned incomplete, out-of-scope, or ungrounded study material. Try again with a shorter excerpt.','output_validation');
+        if(output.kind==='json')return error(502,'The AI returned unreadable study material. Try again.','output_json',paceHeaders);
+        if(output.kind==='schema')return error(502,'The AI returned material in an unexpected format. Try again.','output_schema',paceHeaders);
+        return error(502,'The AI returned incomplete, out-of-scope, or ungrounded study material. Try again with a shorter excerpt.','output_validation',paceHeaders);
       }
       const result=input.operation==='lookup'?withLookupSource(output.data,input):output.data;
-      return new Response(JSON.stringify(result),{headers:{'content-type':'application/json','cache-control':'no-store'}});
+      const headers={'content-type':'application/json','cache-control':'no-store',...paceHeaders};
+      return new Response(JSON.stringify(result),{headers});
     } catch (cause) {
       if(stopped(cause))return error(504,'The AI request timed out. Try again.','provider_timeout');
       return error(502,'The AI provider did not respond. Try again.','provider_transport');

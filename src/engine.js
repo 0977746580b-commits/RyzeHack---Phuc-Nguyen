@@ -1,3 +1,5 @@
+import { DEFAULT_CHUNK_LIMITS, estimateChunkMetrics } from '../shared/study-pacing.js';
+
 export const DAY = 86400000;
 export const DEFAULT_INTERVALS = [1, 3, 7];
 export const LEVELS = ['Adaptive', 'Full bilingual', 'Terminology', 'On demand', 'Independent'];
@@ -99,22 +101,123 @@ export function isDue(t, now = Date.now()) {
   const r = termRecord(t);
   return r.nextReview !== null && r.nextReview <= now;
 }
-export function chunkPages(pages, limit = 5500) {
+function isHighSurrogate(ch) {
+  return typeof ch === 'string' && /[\uD800-\uDBFF]/.test(ch);
+}
+
+function clampSurrogateEnd(text, end, minEnd = 1) {
+  let safe = Math.min(text.length, Math.max(minEnd, end));
+  if (safe < text.length && safe > 0 && isHighSurrogate(text[safe - 1])) {
+    if (safe - 1 >= minEnd) safe--;
+    else if (safe + 1 <= text.length) safe++;
+  }
+  return safe;
+}
+
+function findPreferredSplitEnd(text, maxFitEnd) {
+  const minBoundary = Math.floor(maxFitEnd * 0.45);
+  const newline = text.lastIndexOf('\n', maxFitEnd - 1);
+  if (newline >= minBoundary) return clampSurrogateEnd(text, newline + 1, 1);
+
+  for (let i = maxFitEnd - 1; i >= minBoundary; i--) {
+    const ch = text[i];
+    if ('。！？.!?；;'.includes(ch)) {
+      let end = i + 1;
+      while (end < maxFitEnd && '”’"\')）】」』 '.includes(text[end])) end++;
+      return clampSurrogateEnd(text, end, 1);
+    }
+  }
+
+  for (let i = maxFitEnd - 1; i >= minBoundary; i--) {
+    if (text[i] === ' ' || text[i] === '\t') {
+      return clampSurrogateEnd(text, i + 1, 1);
+    }
+  }
+
+  return clampSurrogateEnd(text, maxFitEnd, 1);
+}
+
+export function chunkPages(pages, limitOrOptions = {}) {
+  const opts = typeof limitOrOptions === 'number'
+    ? { maxChars: limitOrOptions }
+    : (limitOrOptions && typeof limitOrOptions === 'object' ? limitOrOptions : {});
+  const maxChars = Math.max(1, Number(opts.maxChars) || DEFAULT_CHUNK_LIMITS.maxChars);
+  const maxItems = Math.max(1, Number(opts.maxItems) || DEFAULT_CHUNK_LIMITS.maxItems);
+  const maxSourceInputTokens = Math.max(64, Number(opts.maxSourceInputTokens) || DEFAULT_CHUNK_LIMITS.maxSourceInputTokens);
+  const maxTranslationOutputTokens = Math.max(64, Number(opts.maxTranslationOutputTokens) || DEFAULT_CHUNK_LIMITS.maxTranslationOutputTokens);
+  const perItemInputOverheadTokens = Number.isFinite(opts.perItemInputOverheadTokens)
+    ? Math.max(0, opts.perItemInputOverheadTokens)
+    : DEFAULT_CHUNK_LIMITS.perItemInputOverheadTokens;
+  const perItemOutputOverheadTokens = Number.isFinite(opts.perItemOutputOverheadTokens)
+    ? Math.max(0, opts.perItemOutputOverheadTokens)
+    : DEFAULT_CHUNK_LIMITS.perItemOutputOverheadTokens;
+
+  const singleInputBudget = Math.max(32, maxSourceInputTokens - perItemInputOverheadTokens);
+  const singleOutputBudget = Math.max(32, maxTranslationOutputTokens - perItemOutputOverheadTokens);
+
   const chunks = [];
-  let batch = [], size = 0;
+  let batch = [];
+  let batchChars = 0;
+  let batchInputTokens = 0;
+  let batchOutputTokens = 0;
+
   for (const page of pages) {
-    let remaining = page.text;
+    let remaining = typeof page?.text === 'string' ? page.text : '';
     while (remaining.length) {
-      let end = Math.min(remaining.length,limit);
-      if (end < remaining.length) {
-        const boundary = remaining.lastIndexOf('\n',end - 1);
-        if (boundary > limit / 2) end = boundary + 1;
-        else if (/[\uD800-\uDBFF]/.test(remaining[end-1])) end--;
+      const cap = Math.min(remaining.length, maxChars);
+      const minStep = clampSurrogateEnd(remaining, 1, 1);
+      let end = clampSurrogateEnd(remaining, cap, minStep);
+      const fullMetrics = estimateChunkMetrics(remaining.slice(0, end));
+
+      if (
+        fullMetrics.inputTokens > singleInputBudget ||
+        fullMetrics.translationOutputTokens > singleOutputBudget
+      ) {
+        let lo = minStep;
+        let hi = end;
+        let best = minStep;
+        while (lo <= hi) {
+          const rawMid = Math.floor((lo + hi) / 2);
+          const mid = clampSurrogateEnd(remaining, rawMid, minStep);
+          const m = estimateChunkMetrics(remaining.slice(0, mid));
+          if (m.inputTokens <= singleInputBudget && m.translationOutputTokens <= singleOutputBudget) {
+            if (mid > best) best = mid;
+            lo = rawMid + 1;
+          } else {
+            hi = rawMid - 1;
+          }
+        }
+        end = best < remaining.length ? findPreferredSplitEnd(remaining, best) : best;
+      } else if (end < remaining.length) {
+        end = findPreferredSplitEnd(remaining, end);
       }
-      const original = remaining.slice(0,end);
+
+      const original = remaining.slice(0, end);
       remaining = remaining.slice(end);
-      if (size + original.length > limit || batch.length >= 30) {chunks.push(batch);batch=[];size=0;}
-      batch.push({ref:page.ref,original}); size+=original.length;
+      const pieceMetrics = estimateChunkMetrics(original);
+      const itemInputTokens = pieceMetrics.inputTokens + perItemInputOverheadTokens;
+      const itemOutputTokens = pieceMetrics.translationOutputTokens + perItemOutputOverheadTokens;
+
+      if (
+        batch.length > 0 &&
+        (
+          batch.length >= maxItems ||
+          batchChars + original.length > maxChars ||
+          batchInputTokens + itemInputTokens > maxSourceInputTokens ||
+          batchOutputTokens + itemOutputTokens > maxTranslationOutputTokens
+        )
+      ) {
+        chunks.push(batch);
+        batch = [];
+        batchChars = 0;
+        batchInputTokens = 0;
+        batchOutputTokens = 0;
+      }
+
+      batch.push({ ref: page.ref, original });
+      batchChars += original.length;
+      batchInputTokens += itemInputTokens;
+      batchOutputTokens += itemOutputTokens;
     }
   }
   if (batch.length) chunks.push(batch);

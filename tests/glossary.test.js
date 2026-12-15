@@ -110,9 +110,16 @@ test('analysis keeps the exact imported section and lets earlier saves safely di
   const {course,material}=courseFixture(),[s]=course.sections;
   const a=lookupContext(course,s,0,'資本'),entry=addGlossaryEntry(course,modelResult(a.request),a.source,'early').entry;
   assert.deepEqual(glossaryConceptIds(course,entry),[]);
-  t.mock.method(globalThis,'fetch',async()=>Response.json({translations:s.paragraphs.map(()=>({title:'Source',translation:'Capital is productive equipment.',uncertainty:''})),objectives:[],
-    terms:[{id:'t',original:'資本',translation:'Capital',definition:'Equipment',example:'資本',ref:s.ref}],concepts:[{id:'c',title:'Capital',preferredTitle:'Capital',targetTitle:'資本',definition:'Equipment',sourceRefs:[s.ref],termIds:['t'],prerequisiteIds:[]}],
-    questions:[{mode:'terminology',evidenceType:'target-terminology',transferMode:null,rubric:null,termIds:['t'],assessedTermIds:['t'],conceptId:'c',ref:s.ref,difficulty:'Introductory',prompt:'どれですか？',translatedPrompt:'Which is it?',passage:'',translatedPassage:'',options:['甲','乙','丙'],translatedOptions:['A','B','C'],correctIndex:0,explanation:'A is correct.'}]}));
+  const diagStages=['preferred-concept','preferred-concept','target-terminology','target-comprehension','target-application'];
+  const practiceModes=[['terminology','target-terminology'],['reading','target-comprehension'],['instructions','target-comprehension'],['independent','target-application'],['review',null]];
+  const qBase={transferMode:null,rubric:null,termIds:['t'],conceptId:'c',ref:s.ref,difficulty:'Introductory',options:['甲','乙','丙'],translatedOptions:['A','B','C'],correctIndex:0,explanation:'A is correct.'};
+  t.mock.method(globalThis,'fetch',async(_url,req)=>{
+    const body=JSON.parse(req.body);
+    if(body.operation==='analyze_core')return Response.json({translations:s.paragraphs.map(()=>({title:'Source',translation:'Capital is productive equipment.',uncertainty:''})),objectives:[],
+      terms:[{id:'t',original:'資本',translation:'Capital',definition:'Equipment',example:'資本',ref:s.ref}],concepts:[{id:'c',title:'Capital',preferredTitle:'Capital',targetTitle:'資本',definition:'Equipment',sourceRefs:[s.ref],termIds:['t'],prerequisiteIds:[]}]});
+    if(body.mode==='diagnostic')return Response.json({questions:diagStages.map((evidenceType,i)=>({...qBase,mode:'diagnostic',evidenceType,assessedTermIds:i<2?[]:['t'],prompt:i<2?`Which item ${i}?`:`問題 ${i}？`,translatedPrompt:i<2?`Which item ${i}?`:`Question ${i}?`,passage:'',translatedPassage:'',...(i<2?{options:qBase.translatedOptions}:{})}))});
+    return Response.json({questions:practiceModes.map(([mode,evidenceType])=>({...qBase,mode,evidenceType,assessedTermIds:['t'],prompt:`${mode}: どれですか？`,translatedPrompt:`${mode}: Which is it?`,passage:mode==='reading'?context:'',translatedPassage:mode==='reading'?'An oven for baking bread is capital.':''}))});
+  });
   Object.assign(course,await analyzeMaterial(course,material,()=>{}));
   assert.equal(course.sections[0].id,s.id);assert.equal(resolveGlossarySource(course,entry).section.id,s.id);
   assert.deepEqual(glossaryConceptIds(course,entry),[course.concepts[0].id]);

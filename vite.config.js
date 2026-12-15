@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv } from 'vite';
 import { createStudyHandler } from './server/study.js';
 import { groqDevWarning } from './server/groq-dev-diagnostics.js';
+import { studyFailureWarning } from './server/study-diagnostics.js';
 
 export function localStudyPlugin(env,mode,send){
   const handle = createStudyHandler(env,send);
@@ -25,8 +26,18 @@ export function localStudyPlugin(env,mode,send){
     name:'local-study-api',
     configureServer(server){
       const diagnostics={};
+      if(mode==='development'&&env.AI_STUDY_DEV_DIAGNOSTICS==='1'){
+        diagnostics.onStudyFailure=detail=>server.config.logger.warn(studyFailureWarning(detail));
+      }
       if(mode==='development'&&env.AI_GROQ_DEV_DIAGNOSTICS==='1'){
         diagnostics.onGroqHttpError=(...details)=>server.config.logger.warn(groqDevWarning(...details));
+        if(!diagnostics.onStudyFailure){
+          diagnostics.onStudyFailure=detail=>{
+            if(detail?.provider==='groq'&&detail.operation!=='lookup'&&detail.failureStage!=='provider_http'&&detail.failureStage!=='provider_rate_limit'){
+              server.config.logger.warn(studyFailureWarning(detail));
+            }
+          };
+        }
       }
       if(mode==='development'&&env.AI_LOOKUP_DEV_DIAGNOSTICS==='1'){
         diagnostics.onLookupRejection=({ruleId,field,category})=>

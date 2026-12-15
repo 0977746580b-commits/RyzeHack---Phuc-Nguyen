@@ -116,6 +116,12 @@ test('transport signals, provider-validation category, and private error fields'
   assert.deepEqual(classifyHttp(429, { message: 'blocked on output tokens per minute (OTPM): Limit 1000, Requested 3600' }), { kind: 'rate_output', outputLimit: 1000 });
   assert.equal(classifyHttp(429, { message: 'tokens per day' }).kind, 'daily_quota');
   assert.equal(classifyHttp(429, { code: 'insufficient_quota' }).kind, 'quota_or_billing');
+  assert.equal(classifyHttp(413, { code: 'rate_limit_exceeded', type: 'tokens', message: 'tokens per day' }).kind, 'daily_quota');
+  assert.deepEqual(classifyHttp(413, { code: 'rate_limit_exceeded', message: 'blocked on output tokens per minute (OTPM): Limit 1000, Requested 3600' }), { kind: 'rate_output', outputLimit: 1000 });
+  assert.equal(classifyHttp(413, { code: 'rate_limit_reached', type: 'rate_limit_error', message: 'requests per minute' }).kind, 'rate_requests');
+  assert.equal(classifyHttp(413, { code: 'rate_limit_exceeded', type: 'tokens', message: 'TPM limit reached' }).kind, 'rate_tokens');
+  assert.equal(classifyHttp(413, { code: 'context_length_exceeded', type: 'invalid_request_error' }).kind, 'request_too_large');
+  assert.equal(classifyHttp(413, { code: 'request_too_large', type: 'invalid_request_error' }).kind, 'request_too_large');
   assert.equal(parseDurationMs('1m2.5s'), 62500);
   assert.equal(parseDurationMs('nonsense3m'), null);
   assert.equal(parseRetryAfterMs('2'), 2000);

@@ -328,3 +328,168 @@ test('production api/study.js handler wires diagnostic callback via console.warn
     }
   }
 });
+
+test('incomplete provider responses log safe providerStatus, incompleteReason, and usage without leaking secrets', async () => {
+  for (const [reason, expectedStage] of [
+    ['max_output_tokens', 'provider_output_limit'],
+    ['content_filter', 'provider_refusal'],
+    ['other_reason', 'provider_incomplete'],
+  ]) {
+    const logs = [];
+    const handler = createStudyHandler(groqEnv, async () => Response.json({
+      status: 'incomplete',
+      incomplete_details: { reason },
+      usage: {
+        input_tokens: 910,
+        output_tokens: 4200,
+        output_tokens_details: { reasoning_tokens: 3100 },
+        total_tokens: 5110,
+        prompt_text: PROMPT_TEXT,
+      },
+      output: [{ type: 'message', content: [{ type: 'output_text', text: `{"partial":"${GENERATED_LEAK}"` }] }],
+    }, {
+      status: 200,
+      headers: { 'x-groq-request-id': VALID_REQUEST_ID },
+    }), {
+      onStudyFailure: diagnostic => logs.push(studyFailureWarning(diagnostic)),
+    });
+
+    const res = await handler(makePost());
+    assert.equal(res.status, expectedStage === 'provider_incomplete' ? 502 : 422);
+    const body = await res.json();
+    assert.equal(body.code, expectedStage === 'provider_refusal' ? 'provider_refusal' : expectedStage === 'provider_output_limit' ? 'provider_output_limit' : 'provider_incomplete');
+    assert.equal(logs.length, 1);
+    const parsed = JSON.parse(logs[0].slice(PREFIX.length));
+    assert.deepEqual(parsed, {
+      operation: 'analyze',
+      failureStage: expectedStage,
+      provider: 'groq',
+      model: 'openai/gpt-oss-120b',
+      providerHttpStatus: 200,
+      providerRequestId: VALID_REQUEST_ID,
+      providerStatus: 'incomplete',
+      ...(reason !== 'other_reason' ? { incompleteReason: reason } : {}),
+      usage: {
+        inputTokens: 910,
+        outputTokens: 4200,
+        reasoningTokens: 3100,
+        totalTokens: 5110,
+      },
+    });
+    assertNoSecrets(logs[0]);
+    assertNoSecrets(JSON.stringify(body));
+  }
+});
+
+test('413 rate_limit_exceeded and 429 rate limits log sanitized rateLimit headers without leaking raw values or secrets', async () => {
+  for (const status of [413, 429]) {
+    const logs = [];
+    const handler = createStudyHandler(groqEnv, async () => Response.json({
+      error: {
+        code: 'rate_limit_exceeded',
+        type: 'tokens',
+        message: `TPM limit reached for ${KEY} ${SOURCE}`,
+      },
+    }, {
+      status,
+      headers: {
+        'x-groq-request-id': VALID_REQUEST_ID,
+        'x-ratelimit-limit-requests': '30',
+        'x-ratelimit-remaining-requests': '29',
+        'x-ratelimit-reset-requests': '2s',
+        'x-ratelimit-limit-tokens': '8000',
+        'x-ratelimit-remaining-tokens': '142',
+        'x-ratelimit-reset-tokens': '35.5s',
+        'retry-after': '36',
+        'x-secret-header': KEY,
+      },
+    }), {
+      onStudyFailure: diagnostic => logs.push(studyFailureWarning(diagnostic)),
+    });
+
+    const res = await handler(makePost());
+    assert.equal(res.status, 429);
+    const body = await res.json();
+    assert.equal(body.code, 'provider_rate_limit');
+    assert.equal(logs.length, 1);
+    assert.deepEqual(JSON.parse(logs[0].slice(PREFIX.length)), {
+      operation: 'analyze',
+      failureStage: 'provider_rate_limit',
+      provider: 'groq',
+      model: 'openai/gpt-oss-120b',
+      providerHttpStatus: status,
+      providerRequestId: VALID_REQUEST_ID,
+      providerErrorCode: 'rate_limit_exceeded',
+      providerErrorType: 'tokens',
+      rateLimit: {
+        limitRequests: 30,
+        remainingRequests: 29,
+        resetRequests: '2s',
+        limitTokens: 8000,
+        remainingTokens: 142,
+        resetTokens: '35.5s',
+        retryAfter: 36,
+      },
+    });
+    assertNoSecrets(logs[0]);
+    assertNoSecrets(JSON.stringify(body));
+  }
+});
+
+test('429 insufficient_quota and provider refusal content blocks log sanitized diagnostics without secret leaks', async () => {
+  const quotaLogs = [];
+  const quotaHandler = createStudyHandler(groqEnv, async () => Response.json({
+    error: {
+      code: 'insufficient_quota',
+      type: 'insufficient_quota',
+      message: `Billing detail ${KEY} ${SOURCE}`,
+    },
+  }, {
+    status: 429,
+    headers: { 'x-groq-request-id': VALID_REQUEST_ID },
+  }), {
+    onStudyFailure: diagnostic => quotaLogs.push(studyFailureWarning(diagnostic)),
+  });
+  const quotaRes = await quotaHandler(makePost());
+  assert.equal(quotaRes.status, 503);
+  assert.equal((await quotaRes.json()).code, 'provider_quota');
+  assert.equal(quotaLogs.length, 1);
+  assert.deepEqual(JSON.parse(quotaLogs[0].slice(PREFIX.length)), {
+    operation: 'analyze',
+    failureStage: 'provider_http',
+    provider: 'groq',
+    model: 'openai/gpt-oss-120b',
+    providerHttpStatus: 429,
+    providerRequestId: VALID_REQUEST_ID,
+    providerErrorCode: 'insufficient_quota',
+    providerErrorType: 'insufficient_quota',
+  });
+  assertNoSecrets(quotaLogs[0]);
+
+  const refusalLogs = [];
+  const refusalHandler = createStudyHandler(groqEnv, async () => Response.json({
+    status: 'completed',
+    output: [{ type: 'message', content: [{ type: 'refusal', refusal: `Refused because ${SOURCE} ${PROMPT_TEXT}` }] }],
+  }, {
+    status: 200,
+    headers: { 'x-groq-request-id': VALID_REQUEST_ID },
+  }), {
+    onStudyFailure: diagnostic => refusalLogs.push(studyFailureWarning(diagnostic)),
+  });
+  const refusalRes = await refusalHandler(makePost());
+  assert.equal(refusalRes.status, 422);
+  const refusalBody = await refusalRes.json();
+  assert.equal(refusalBody.code, 'provider_refusal');
+  assert.equal(refusalLogs.length, 1);
+  assert.deepEqual(JSON.parse(refusalLogs[0].slice(PREFIX.length)), {
+    operation: 'analyze',
+    failureStage: 'provider_refusal',
+    provider: 'groq',
+    model: 'openai/gpt-oss-120b',
+    providerHttpStatus: 200,
+    providerRequestId: VALID_REQUEST_ID,
+    providerStatus: 'completed',
+  });
+  assertNoSecrets(refusalLogs[0]);
+  assertNoSecrets(JSON.stringify(refusalBody));
+});

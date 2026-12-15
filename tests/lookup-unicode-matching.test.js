@@ -194,7 +194,7 @@ test('duplicate text across separate documents and segments preserves distinct s
 
 test('long context (>2200 UTF-16 units) with surrogate pairs and NFD accents preserves exact UTF-16 termOffset', () => {
   const nfdTerm = 'énergie libre';
-  const context = '😀'.repeat(850) + ` La ${nfdTerm} compte. ` + '𠮷'.repeat(850);
+  const context = '😀'.repeat(200) + 'abcd '.repeat(170) + ` La ${nfdTerm} compte. ` + 'abcd '.repeat(170) + '𠮷'.repeat(200);
   const course = makeCourse({target:'French', subject:'Engineering', pages:[{ref:'Page 1', text:context}]});
   const hit = lookupContext(course, course.sections[0], 0, 'énergie libre');
   assert.ok(hit);

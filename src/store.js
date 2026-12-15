@@ -20,8 +20,29 @@ const rubric = v => fields('expected')(v)&&list(v.criteria,str)&&v.criteria.leng
 const concept = c => fields('id','title','definition')(c)&&['preferredTitle','targetTitle'].every(k=>optional(c[k],str))&&['sourceRefs','termIds','prerequisiteIds'].every(k=>optional(c[k],a=>list(a,str)));
 const snapshot = v => v===null || (fields('knowledge','language','gap')(v)&&GAPS.includes(v.gap));
 const question = q => fields('id','mode','conceptId','ref','difficulty','prompt','translatedPrompt','passage','translatedPassage','explanation')(q) && list(q.termIds,str) && optional(q.assessedTermIds,a=>list(a,str)) && list(q.options,str) && list(q.translatedOptions,str) && q.translatedOptions.length===q.options.length && Number.isInteger(q.correctIndex) && (q.rubric?(q.options.length===0&&q.correctIndex===-1):(q.options.length>=2&&q.correctIndex>=0&&q.correctIndex<q.options.length)) && optional(q.evidenceType,skill) && optional(q.transferMode,transferMode) && optional(q.rubric,rubric);
+function repairMissingSectionExcerpts(course) {
+  if (!Array.isArray(course?.sections) || !course.sections.length) return course;
+  const sectionIds = new Set(course.sections.map(s => s.id));
+  const byMaterial = new Map();
+  for (const s of course.sections) {
+    if (!s.materialId) continue;
+    if (!byMaterial.has(s.materialId)) byMaterial.set(s.materialId, []);
+    byMaterial.get(s.materialId).push(s);
+  }
+  const remap = (item, refs) => {
+    if (!item?.sourceExcerpt?.sectionId || sectionIds.has(item.sourceExcerpt.sectionId) || !item.materialId) return;
+    const candidates = byMaterial.get(item.materialId);
+    if (!candidates?.length) return;
+    const match = [item.sourceExcerpt.ref, ...refs].filter(Boolean).map(r => candidates.find(s => s.ref === r || s.paragraphs?.some(p => p.ref === r))).find(Boolean) ?? candidates[0];
+    const keepRef = item.sourceExcerpt.ref && (match.ref === item.sourceExcerpt.ref || match.paragraphs?.some(p => p.ref === item.sourceExcerpt.ref));
+    item.sourceExcerpt = keepRef ? { sectionId: match.id, ref: item.sourceExcerpt.ref } : { sectionId: match.id };
+  };
+  for (const concept of course.concepts ?? []) remap(concept, concept.sourceRefs ?? []);
+  for (const q of course.questions ?? []) remap(q, [q.ref]);
+  return course;
+}
 export function migrateData(data) {
-  data.courses = data.courses.map(upgradeDemo);
+  data.courses = data.courses.map(c => repairMissingSectionExcerpts(upgradeDemo(c)));
   const byCourse = new Map();
   for (const a of data.attempts) {
     if (!byCourse.has(a.courseId)) byCourse.set(a.courseId, []);

@@ -3,7 +3,7 @@ import {blank,load,save,id,validateBackup} from './store.js';
 import {LEVELS,MODES,STATUSES,termRecord,supportFor,recordAttempt,metrics,diagnostic,isDue} from './engine.js';
 import {act,courseOption,date,e,empty,groupSessions,icon,label,lang,langOptions,language,metricPct,pair,status,trend} from './view.js';
 import {extractMaterial} from './material.js';
-import {study,analyzeMaterial,rawSections,questionContext,feedbackPayload,freshGeneratedQuestions,normalizeQuestion} from './live.js';
+import {study,analyzeMaterial,applyMaterialAnalysis,rawSections,questionContext,feedbackPayload,freshGeneratedQuestions,normalizeQuestion} from './live.js';
 import {demoCourses} from './demo.js';
 import {upgradeDemo} from './demo-transition.js';
 import {adaptiveTerm,conceptMap,diagnosticItems,evidenceSnapshot,freshQuestions,gradeWritten,itemKey,prioritized,TYPES,TRANSFER_MODES,THRESHOLDS,validThresholds} from './mastery.js';
@@ -653,16 +653,12 @@ function busy(form,task){
   });
 }
 const working=(form,message)=>{const el=form.querySelector('[data-working]');if(el)el.textContent=message;};
+const stageLabels={core:'analyzing excerpt',diagnostic:'generating diagnostic questions',practice:'generating practice questions',review:'generating practice questions',pace:'waiting for rate-limit window'};
 async function generateMaterial(c,m,form){
   if(m.processed)throw new Error('This material already has generated learning aids.');
   try{
-    const result=await analyzeMaterial(c,m,(i,n)=>working(form,`Generating learning aids: part ${i} of ${n}…`));
-    const first=c.sections.findIndex(s=>s.materialId===m.id);
-    const before=c.sections.slice(0,first<0?c.sections.length:first);
-    const after=first<0?[]:c.sections.slice(first).filter(s=>s.materialId!==m.id);
-    c.sections=[...before,...result.sections,...after];
-    for(const key of ['concepts','terms','questions'])c[key].push(...result[key]);
-    c.objectives=[...new Set([...(c.objectives||[]),...result.objectives])];m.processed=true;delete m.analysisCache;
+    const result=await analyzeMaterial(c,m,(i,n,stage)=>working(form,`Generating learning aids: part ${i} of ${n}${stageLabels[stage]?` (${stageLabels[stage]})`:''}…`));
+    applyMaterialAnalysis(c,m,result);
   }finally{if(state.courses.includes(c))persist();}
 }
 function field(data,key){return String(data.get(key)??'').trim();}

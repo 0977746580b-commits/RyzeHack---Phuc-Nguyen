@@ -247,7 +247,7 @@ test('same term in multiple occurrences and segments keeps the selected evidence
 });
 
 test('long context has an exact UTF-16 window; imported chunk breaks can bisect a term', () => {
-  const term = 'thermal expansion', context = '🙂'.repeat(900) + ` ${term}. ` + '🙂'.repeat(900);
+  const term = 'thermal expansion', context = '🙂'.repeat(200) + ' ' + 'x'.repeat(850) + ` ${term}. ` + 'x'.repeat(850) + ' ' + '🙂'.repeat(200);
   const fixture = {language:'English',subject:'Engineering',term,context};
   const {at} = build(fixture), lookup = at(0,0);
   assert.ok(lookup.request.context.length <= 2200);
@@ -257,7 +257,7 @@ test('long context has an exact UTF-16 window; imported chunk breaks can bisect 
   const trim = termExcerpt('🙂🙂Term🙂🙂','Term',4,6);
   assert.equal(trim.text,'Term');
   assert.equal(trim.offset,0);
-  const split = build({...fixture,context:`${'x'.repeat(5493)}${term} is important.`});
+  const split = build({...fixture,context:`${'x'.repeat(3700)}${term} is important.`});
   assert.equal(split.sections.length,2);
   assert.equal(split.at(0,0),null);
   assert.equal(split.at(1,0),null);

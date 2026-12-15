@@ -22,7 +22,7 @@ export function buildRequest(task, model) {
     ],
     temperature: task.temperature,
     max_completion_tokens: task.maxCompletionTokens,
-    response_format: groqFormat(task.operation),
+    response_format: groqFormat(task.operation, task.input),
   };
 }
 
@@ -96,7 +96,18 @@ export function classifyHttp(status, error = {}) {
   if (status === 401 || status === 403) return { kind: 'auth_or_access' };
   if (status === 402) return { kind: 'quota_or_billing' };
   if (status === 404) return { kind: 'model_or_endpoint' };
-  if (status === 413 || code === 'context_length_exceeded') return { kind: 'request_too_large' };
+  if (status === 413) {
+    const isRateLimit = code === 'rate_limit_exceeded' || code === 'rate_limit_reached' || error?.type === 'rate_limit_error' || error?.type === 'tokens' || error?.type === 'requests';
+    if (isRateLimit) {
+      if (/per day|\b(?:rpd|tpd)\b/i.test(message)) return { kind: 'daily_quota' };
+      if (otp) return { kind: 'rate_output', outputLimit };
+      if (error?.type === 'requests' || /requests per minute|\brpm\b/i.test(message)) return { kind: 'rate_requests' };
+      if (error?.type === 'tokens' || /tokens per minute|\b(?:itpm|tpm)\b/i.test(message)) return { kind: 'rate_tokens' };
+      return { kind: 'rate_tokens' };
+    }
+    return { kind: 'request_too_large' };
+  }
+  if (code === 'context_length_exceeded') return { kind: 'request_too_large' };
   if (status >= 500) return { kind: 'provider_5xx' };
   return { kind: status >= 400 ? 'request_rejected' : 'unexpected_http' };
 }

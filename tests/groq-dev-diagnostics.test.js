@@ -70,7 +70,10 @@ for(const [status,code,type,localStatus,localCode] of [
     assert.ok(!line.includes(secret),'Diagnostic contains disallowed data');
     assert.ok(!enabled.result.body.includes(secret),'Client response contains disallowed data');
   }
-  assert.deepEqual(enabled.result.headers,{'cache-control':'no-store','content-type':'application/json'});
+  assert.equal(enabled.result.headers['cache-control'],'no-store');
+  assert.equal(enabled.result.headers['content-type'],'application/json');
+  assert.ok(Number(enabled.result.headers['x-study-pace-ms'])>0);
+  assert.equal(enabled.result.headers['x-study-rate-state'],'rt=12;lt=8000;rst=62500;rr=0;lr=100;rsr=2000');
 });
 
 test('unsafe metadata in allowlisted slots is omitted; raw provider fields never escape',async()=>{
@@ -115,4 +118,72 @@ test('a diagnostic logger failure cannot change what the client gets',async()=>{
   const disabled=await run({flag:'',makeUpstream});
   assert.equal(attempts,1);
   assert.deepEqual(result,disabled.result);
+});
+
+test('Regression K: Vite dev diagnostics safely log provider_output_limit and token_limit_exceeded without leaking secrets or logging in preview/production',async()=>{
+  const runAnalyze=async({groqFlag=null,studyFlag=null,mode='development',preview=false,base=env.AI_BASE_URL,makeUpstream}={})=>{
+    const logs=[];
+    let middleware;
+    const config={...env,AI_BASE_URL:base};
+    if(groqFlag!==null)config.AI_GROQ_DEV_DIAGNOSTICS=groqFlag;
+    if(studyFlag!==null)config.AI_STUDY_DEV_DIAGNOSTICS=studyFlag;
+    const plugin=localStudyPlugin(config,mode,async()=>makeUpstream());
+    const server={middlewares:{use(fn){middleware=fn;}},config:{logger:{warn:m=>logs.push(m)}}};
+    if(preview)plugin.configurePreviewServer(server);
+    else plugin.configureServer(server);
+    const req=Object.assign(Readable.from([Buffer.from(JSON.stringify({
+      operation:'analyze_core',subject:'Economics',preferred:'English',target:'Chinese',consent:true,
+      source:[{ref:'Page 1',original:`宏观经济政策 ${source}`}],
+    }))]),{url:'/api/study',method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${key}`}});
+    const result={};
+    const res={writeHead(status,headers){Object.assign(result,{status,headers});return this;},end(body){result.body=body;}};
+    await middleware(req,res,()=>assert.fail('Study route fell through'));
+    return {logs,result};
+  };
+
+  const outputLimitUpstream=()=>Response.json({
+    status:'incomplete',
+    incomplete_details:{reason:'max_output_tokens'},
+    usage:{input_tokens:800,output_tokens:2600,output_tokens_details:{reasoning_tokens:1800},total_tokens:3400,prompt_text:source},
+    output:[{type:'message',content:[{type:'output_text',text:`{"partial":"${source}"`}]}],
+  },{status:200,headers:{'x-groq-request-id':requestId}});
+
+  const groqOnly=await runAnalyze({groqFlag:'1',makeUpstream:outputLimitUpstream});
+  const disabled=await runAnalyze({makeUpstream:outputLimitUpstream});
+  assert.deepEqual(groqOnly.result,disabled.result);
+  assert.equal(groqOnly.result.status,422);
+  assert.equal(JSON.parse(groqOnly.result.body).code,'provider_output_limit');
+  assert.deepEqual(disabled.logs,[]);
+  assert.equal(groqOnly.logs.length,1);
+  assert.ok(groqOnly.logs[0].startsWith('[study:diagnostic] '));
+  const parsedOut=JSON.parse(groqOnly.logs[0].slice('[study:diagnostic] '.length));
+  assert.equal(parsedOut.failureStage,'provider_output_limit');
+  assert.equal(parsedOut.incompleteReason,'max_output_tokens');
+  assert.equal(parsedOut.providerRequestId,requestId);
+  assert.equal(parsedOut.usage.outputTokens,2600);
+  for(const secret of [key,source,'Bearer','authorization']){
+    assert.ok(!groqOnly.logs[0].includes(secret));
+    assert.ok(!groqOnly.result.body.includes(secret));
+  }
+
+  const tokenLimitUpstream=()=>Response.json({
+    error:{code:'rate_limit_exceeded',type:'tokens',message:`Too big ${key} ${source}`},
+  },{status:413,headers:{'x-groq-request-id':requestId,'x-ratelimit-limit-tokens':'2000','x-ratelimit-remaining-tokens':'2000'}});
+
+  const studyDev=await runAnalyze({studyFlag:'1',base:'https://api.openai.com/v1',makeUpstream:tokenLimitUpstream});
+  assert.equal(studyDev.result.status,422);
+  assert.equal(JSON.parse(studyDev.result.body).code,'token_limit_exceeded');
+  assert.equal(studyDev.logs.length,1);
+  assert.ok(studyDev.logs[0].startsWith('[study:diagnostic] '));
+  const parsedTok=JSON.parse(studyDev.logs[0].slice('[study:diagnostic] '.length));
+  assert.equal(parsedTok.failureStage,'token_limit_exceeded');
+  assert.equal(parsedTok.tokenBudget.limitTokens,2000);
+  for(const secret of [key,source,'Bearer','authorization']){
+    assert.ok(!studyDev.logs[0].includes(secret));
+  }
+
+  for(const settings of [{groqFlag:'1',preview:true},{studyFlag:'1',preview:true},{groqFlag:'1',mode:'production'},{studyFlag:'1',mode:'production'}]){
+    const prod=await runAnalyze({...settings,makeUpstream:outputLimitUpstream});
+    assert.deepEqual(prod.logs,[]);
+  }
 });
