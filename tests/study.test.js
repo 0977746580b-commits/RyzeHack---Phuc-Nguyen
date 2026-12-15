@@ -247,3 +247,35 @@ test('per-instance rate limiting normalizes client IP headers and client sources
     assert.doesNotMatch(code,/AI_API_KEY|AI_ACCESS_CODE|acadelingo-live-code|Live AI access/);
   }
 });
+
+test('analyze normalizes stray transferMode/rubric on non-transfer choice items while still rejecting transfer misuse',()=>{
+  const instructions=studyInstructions(input);
+  assert.match(instructions,/Never use mode transfer or evidenceType independent-transfer; set transferMode and rubric to null on every item\./);
+
+  const stray=structuredClone(valid);
+  stray.questions[3].transferMode='application';
+  stray.questions[3].rubric={expected:'',criteria:[],accepted:[]};
+  const normalized=validateStudyOutput(JSON.stringify(stray),input);
+  assert.equal(normalized.ok,true);
+  assert.equal(normalized.data.questions[3].transferMode,null);
+  assert.equal(normalized.data.questions[3].rubric,null);
+
+  const nonTransferScope={...input,operation:'questions',mode:'reading',concepts:[{id:'c',title:'Opportunity cost'}],terms:[{id:'t',original:'機会費用'}],avoid:[]};
+  const readingBase=structuredClone(valid.questions.find(q=>q.mode==='reading'));
+  const readingWithStray={questions:[0,1,2,3].map(i=>({...readingBase,prompt:`第${i}の読解で何が分かりますか？`,transferMode:'reading',rubric:{expected:'',criteria:[],accepted:[]}}))};
+  const normalizedReading=validateStudyOutput(JSON.stringify(readingWithStray),nonTransferScope);
+  assert.equal(normalizedReading.ok,true);
+  assert.ok(normalizedReading.data.questions.every(q=>q.transferMode===null&&q.rubric===null));
+
+  const badEvidence=structuredClone(valid);
+  badEvidence.questions[3].evidenceType='independent-transfer';
+  assert.equal(validateStudyOutput(JSON.stringify(badEvidence),input).code,'invalid_transfer_metadata');
+
+  const writtenInAnalyze=structuredClone(valid);
+  writtenInAnalyze.questions[3].options=[];
+  writtenInAnalyze.questions[3].translatedOptions=[];
+  writtenInAnalyze.questions[3].correctIndex=-1;
+  writtenInAnalyze.questions[3].rubric={expected:'x',criteria:['y'],accepted:[]};
+  assert.equal(validateStudyOutput(JSON.stringify(writtenInAnalyze),input).code,'invalid_transfer_metadata');
+});
+

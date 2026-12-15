@@ -49,7 +49,7 @@ export function studyInstructions(input) {
   if(input.operation==='lookup')return lookupInstructions(input.subject);
   if(Object.hasOwn(glossaryInstructions,input.operation))return glossaryInstructions[input.operation];
   if(input.operation==='feedback')return `${common}\nEvaluate only this answer, using the question passage (if supplied), the source, expected answer and every supplied criterion. Accept equivalent wording, not keyword overlap alone. If responseLanguage is supplied, a clearly wrong language is incorrect even if the idea is right; choose uncertain if the language or evidence cannot be determined. Use correct only when all essential criteria are met; use incorrect for a clear misconception or identifiable missing requirement; use uncertain if the evidence is ambiguous. Write explanation only in the preferred language, even if the answer is in the target language. Name the specific strength, misconception or gap and give one concrete next step. Do not infer proficiency from a single answer.`;
-  if(input.operation==='analyze')return `${common}\nTranslate all source entries in their original order, one translations entry per source entry. Write its title, translation and uncertainty in preferred; use empty uncertainty when confident. Extract up to three objectives and one to three main concepts, not incidental details. Set concept title equal to preferredTitle; write definitions and objectives in preferred and targetTitle in target. Extract one to eight genuine key terms: original must be a verbatim substring of the original text at the same ref; translation and definition are preferred, example is target. Use short distinct IDs (such as c1 and t1), and reuse them exactly in linked fields. Use [] for unknown prerequisites.\n${diagnostic} Also create one item for each of terminology (target-terminology), reading and instructions (target-comprehension), independent (target-application), and review (null), for ten items total. Use an extracted concept and refs for every item.\n${languages}\n${itemRules}`;
+  if(input.operation==='analyze')return `${common}\nTranslate all source entries in their original order, one translations entry per source entry. Write its title, translation and uncertainty in preferred; use empty uncertainty when confident. Extract up to three objectives and one to three main concepts, not incidental details. Set concept title equal to preferredTitle; write definitions and objectives in preferred and targetTitle in target. Extract one to eight genuine key terms: original must be a verbatim substring of the original text at the same ref; translation and definition are preferred, example is target. Use short distinct IDs (such as c1 and t1), and reuse them exactly in linked fields. Use [] for unknown prerequisites.\n${diagnostic} Also create one item for each of terminology (target-terminology), reading and instructions (target-comprehension), independent (target-application), and review (null), for ten items total. Use an extracted concept and refs for every item. Never use mode transfer or evidenceType independent-transfer; set transferMode and rubric to null on every item.\n${languages}\n${itemRules}`;
   const firstConcept = 'Use the ID of the first input concept for every item.';
   let plan;
   if(input.mode==='diagnostic')plan=`${diagnostic} ${firstConcept}`;
@@ -174,6 +174,17 @@ function inspect(output,input) {
   if(output.objectives.some(v=>wrongScript(v,input.preferred,input.target)))return invalid('wrong_objective_language','objectives');
 }
 
+function normalizeNonTransferChoiceMetadata(data,input){
+  if(input.operation!=='analyze'&&!(input.operation==='questions'&&input.mode!=='transfer'))return data;
+  let changed=false;
+  const questions=data.questions.map(q=>{
+    if(q.mode==='transfer'||q.evidenceType==='independent-transfer'||q.options.length<3||q.correctIndex<0||(q.transferMode===null&&q.rubric===null))return q;
+    changed=true;
+    return {...q,transferMode:null,rubric:null};
+  });
+  return changed?{...data,questions}:data;
+}
+
 export function validateStudyOutput(raw,input){
   let value;
   try{value=JSON.parse(raw);}catch{return {ok:false,kind:'json',code:'invalid_json',path:''};}
@@ -182,5 +193,6 @@ export function validateStudyOutput(raw,input){
     const issue=parsed.error.issues[0];
     return {ok:false,kind:'schema',code:issue.code,path:issue.path.join('.')};
   }
-  return inspect(parsed.data,input)??{ok:true,data:parsed.data};
+  const data=normalizeNonTransferChoiceMetadata(parsed.data,input);
+  return inspect(data,input)??{ok:true,data};
 }
