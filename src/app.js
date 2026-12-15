@@ -3,12 +3,16 @@ import {blank,load,save,id,validateBackup} from './store.js';
 import {LEVELS,MODES,STATUSES,termRecord,supportFor,recordAttempt,metrics,diagnostic,isDue} from './engine.js';
 import {act,courseOption,date,e,empty,groupSessions,icon,label,lang,langOptions,language,metricPct,pair,status,trend} from './view.js';
 import {extractMaterial} from './material.js';
-import {study,analyzeMaterial,rawSections,questionSource,normalizeQuestion} from './live.js';
+import {study,analyzeMaterial,rawSections,questionContext,feedbackPayload,freshGeneratedQuestions,normalizeQuestion} from './live.js';
 import {demoCourses} from './demo.js';
 import {upgradeDemo} from './demo-transition.js';
 import {adaptiveTerm,conceptMap,diagnosticItems,evidenceSnapshot,freshQuestions,gradeWritten,itemKey,prioritized,TYPES,TRANSFER_MODES,THRESHOLDS,validThresholds} from './mastery.js';
-import {gapReason,masteryMap,readinessView,transferConfig,transferSummary} from './path-view.js';
+import {gapReason,learningExcerptSection,masteryMap,readinessView,transferConfig,transferSummary} from './path-view.js';
 import {LAB_STAGES,activeLabRun,beginLabRun,clearCourseLab,clearLabRun,ensureCourseLab,loadLabState,normalizeView,resetLabState,saveLabState,setLabStage} from './lab-state.js';
+import {addGlossaryEntry,checkedLookup,checkedPractice,glossaryConceptIds,lookupContext,lookupKey,memoizedStudy,practiceInputs,readerSelection,resolveGlossarySource,reviewGlossary,savedLookup} from './glossary.js';
+import {glossaryEntries,glossaryPanel,lookupForm,lookupResult} from './glossary-view.js';
+import {exampleExercises,glossaryExample} from './glossary-demo.js';
+import {glossaryKey,normalizeLookupText} from '../shared/glossary-text.js';
 
 const app=document.querySelector('#app'), dialog=document.querySelector('#dialog'), notice=document.querySelector('#notice');
 const nav={overview:['Overview','layout-grid'],courses:['My Courses','library-big'],lab:['Learning Lab','flask-conical'],dictionary:['Academic Dictionary','book-open'],progress:['Progress','chart-no-axes-combined'],settings:['Settings','settings']};
@@ -19,6 +23,9 @@ let lab=loadLabState(state.courses.map(c=>c.id));
 let view='overview', section=0, level=0, selectedTerm=null, revealed=new Set(), navOpen=false, dict={query:'',course:'',subject:'',language:'',status:'',due:false}, progressCourse='', countedSections=new Set();
 let notifyTimer, guidedDemo=false, demoOpenedBridge=false, demoOpenedFading=false;
 const mapFilters={gap:'',knowledge:'',language:''};
+const glossaryUI={courseId:'',query:'',demo:false,run:null};
+const definitions=memoizedStudy(),exercisePlans=memoizedStudy(12);
+let readerCandidate=null,lookupPointer=null,lookupScope=null,lookupDraft=null,lookupReturn=null;
 
 const active=()=>state.courses.find(c=>c.id===state.active);
 const byCourse=c=>state.attempts.filter(a=>a.courseId===c?.id);
@@ -59,8 +66,187 @@ function persist(){
 }
 function heading(title,desc='',controls=''){return `<header class="page-head"><div><h1 tabindex="-1">${e(title)}</h1>${desc?`<p>${e(desc)}</p>`:''}</div>${controls}</header>`;}
 function focusHeading(){document.querySelector('h1')?.focus({preventScroll:true});}
+function clearSelectionDraft(){readerCandidate=null;updateLookupBar();}
+function updateLookupBar(){
+  const btn=document.querySelector('.lookup-toolbar [data-do="lookup-open"]');
+  if(!btn)return;
+  const label=readerCandidate?`Look up “${[...readerCandidate.term].slice(0,22).join('')}${[...readerCandidate.term].length>22?'…':''}”`:'Look up term';
+  if(btn.dataset.label!==label){btn.dataset.label=label;const labelNode=btn.lastChild;if(labelNode?.nodeType===Node.TEXT_NODE)labelNode.textContent=label;}
+  for(const action of document.querySelectorAll('[data-lookup-index]'))action.hidden=Number(action.dataset.lookupIndex)!==readerCandidate?.index;
+  const hint=document.querySelector('[data-lookup-hint]');
+  if(hint)hint.textContent=readerCandidate?`Selected in paragraph ${readerCandidate.index+1}. Use Look up to see its meaning in this reading.`:'Select a word or phrase in the reading, or open Look up term to enter one.';
+}
+function openLookupDialog(c,s,invoker){
+  const targetCourse=c,targetSection=s;
+  if(!targetCourse||!targetSection?.paragraphs.length)return;
+  lookupReturn=invoker??document.querySelector('[data-do="lookup-open"]');
+  const candidate=readerCandidate;
+  lookupScope={course:targetCourse,section:targetSection,candidate};
+  lookupDraft=null;
+  openDialog('Contextual academic lookup',`<div data-lookup-body>${lookupForm(targetSection,readerCandidate,targetCourse.target)}</div>`);
+  const input=dialog.querySelector('[name="term"]');
+  input?.focus();if(input?.value)input.select();
+}
+function glossaryCourse(){
+  return state.courses.find(x=>x.id===glossaryUI.courseId)||active()||state.courses[0]||null;
+}
+function updateGlossaryView(){
+  const host=document.querySelector('[data-glossary-results]');
+  if(!host)return;
+  host.innerHTML=glossaryEntries(glossaryUI.demo?glossaryExample:glossaryCourse(),glossaryUI.query,glossaryUI.demo);
+}
+function startGlossaryPractice(type,items,courseId){
+  glossaryUI.run={type,courseId:courseId??'',items,index:0,revealed:false,answer:null,correct:0};
+  render();
+  document.querySelector('#practice-heading')?.focus({preventScroll:true});
+}
+function snapshotReaderSelection(){
+  if(view!=='reader'||dialog.open)return null;
+  const selection=window.getSelection(),node=selection?.anchorNode;
+  const layer=(node?.nodeType===1?node:node?.parentElement)?.closest('[data-reader-source]');
+  if(!layer||!app.contains(layer))return null;
+  const index=Number(layer.dataset.readerSource),paragraph=active()?.sections[section]?.paragraphs[index];
+  const found=paragraph&&readerSelection(selection,layer,paragraph.original);
+  return found?{...found,index}:null;
+}
+function replaceGlossary(c,entries,onError=notify){
+  const previous=c.glossary;
+  c.glossary=entries;
+  try{save(state);return true;}catch(err){if(previous===undefined)delete c.glossary;else c.glossary=previous;onError(err.message);return false;}
+}
+function resetGlossaryUI(){
+  Object.assign(glossaryUI,{courseId:'',query:'',demo:false,run:null});
+  definitions.clear();exercisePlans.clear();
+}
+function submitLookup(form,data){
+  const scope=lookupScope;
+  if(!scope||view!=='reader'||active()!==scope.course||scope.course.sections[section]!==scope.section)return;
+  const {course:c,section:s,candidate}=scope;
+  const index=Number(data.get('paragraph')),term=field(data,'term');
+  const offset=candidate?.index===index&&normalizeLookupText(candidate.term)===normalizeLookupText(term)?candidate.offset:undefined;
+  const lookup=lookupContext(c,s,index,term,offset);
+  if(!lookup)return showError(form,new Error('This term is not in the selected original paragraph. Check the spelling or choose another excerpt.'));
+  const {request,source}=lookup,key=lookupKey(c,request),saved=savedLookup(c,request,source);
+  if(!saved&&!definitions.has(key)&&!data.has('consent'))return showError(form,new Error('Approve sending this excerpt to look up its meaning, or close to keep it on this device.'));
+  form.querySelector('.form-error').textContent='';
+  return busy(form,async()=>{
+    working(form,saved||definitions.has(key)?'Opening saved definition…':'Looking up the term in context…');
+    const result=saved??await definitions.get(key,async()=>checkedLookup(await study(c,request),request,c.target));
+    if(!dialog.open||!form.isConnected||lookupScope!==scope||view!=='reader'||active()!==c||c.sections[section]!==s)return;
+    lookupDraft={course:c,result,source};
+    const host=form.closest('[data-lookup-body]');
+    host.innerHTML=`<div tabindex="-1" data-definition-result>${lookupResult({...result,source},c,{saved:!!saved})}</div>`;
+    host.firstElementChild.focus();
+  });
+}
+function flashcards(c){
+  return [...(c.glossary??[])].sort((a,b)=>Number(a.status==='Understood')-Number(b.status==='Understood')||(a.lastReviewed??0)-(b.lastReviewed??0)).map(entry=>({entry}));
+}
+function submitVocabulary(form,data){
+  const c=glossaryCourse();
+  if(!c||c.id!==form.dataset.course||glossaryUI.demo||view!=='dictionary'||!data.has('consent'))return;
+  const setup=practiceInputs(c),key=JSON.stringify([c.id,c.subject,c.target,setup.entries]);
+  return busy(form,async()=>{
+    working(form,'Selecting exercises from your saved glossary…');
+    let items=[],message='No reliable exercises were found. Flashcards are ready instead.';
+    if(setup.enough)try{
+      const plan=await exercisePlans.get(key,async()=>{
+        const result=await study(c,{operation:'vocabulary',entries:setup.entries});
+        checkedPractice(result,setup);return result;
+      });
+      items=checkedPractice(plan,setup);
+    }catch(err){message=`${err.message} Flashcards are ready instead.`;}
+    if(!dialog.open||!form.isConnected||view!=='dictionary'||glossaryUI.demo||glossaryCourse()!==c)return;
+    dialog.close();startGlossaryPractice(items.length?'ai':'flash',items.length?items:flashcards(c),c.id);
+    if(!items.length)notify(message);
+  });
+}
+function renderGlossaryPractice(focus='#practice-heading'){
+  render();document.querySelector(focus)?.focus({preventScroll:true});
+}
+function recordGlossaryPractice(run,entry,status,count){
+  if(glossaryUI.demo)return true;
+  const c=glossaryCourse(),item=c?.glossary?.find(x=>x.id===entry.id);
+  return c?.id===run.courseId&&!!item&&replaceGlossary(c,c.glossary.map(x=>x===item?reviewGlossary(x,{status,count}):x));
+}
+function glossaryAction(action,key,el){
+  if(action==='lookup-open'){
+    readerCandidate=lookupPointer?.button===el?lookupPointer.candidate:snapshotReaderSelection()??readerCandidate;
+    lookupPointer=null;
+    const c=active();if(view==='reader'&&c)openLookupDialog(c,c.sections[section],el);
+    return;
+  }
+  if(action==='save-lookup'){
+    const draft=lookupDraft;
+    if(!draft||!dialog.open||active()!==draft.course||!state.courses.includes(draft.course))return;
+    const {course:c,result,source}=draft;
+    const report=message=>{dialog.querySelector('[data-glossary-save-error]').textContent=message;};
+    try{
+      const {entry,added}=addGlossaryEntry(c,result,source,id());
+      if(added&&!replaceGlossary(c,[...(c.glossary??[]),entry],report))return;
+      dialog.querySelector('[data-definition-result]').innerHTML=lookupResult(entry,c,{saved:true});
+      dialog.querySelector('[data-do="open-glossary"]')?.focus();
+      notify(added?'Term saved to your personal glossary.':'This occurrence is already saved.');
+    }catch(err){report(err.message);}
+    return;
+  }
+  if(action==='open-glossary'){
+    Object.assign(glossaryUI,{courseId:key,query:'',demo:false,run:glossaryUI.run?.courseId===key?glossaryUI.run:null});
+    if(dialog.open)dialog.close();go('dictionary');document.querySelector('#glossary-heading')?.focus();return;
+  }
+  if(action==='glossary-demo'||action==='glossary-demo-exit'){
+    Object.assign(glossaryUI,{demo:action==='glossary-demo',query:'',run:null});renderGlossaryPractice('#glossary-heading');return;
+  }
+  if(action==='glossary-demo-lookup'&&glossaryUI.demo){openDialog('Example contextual lookup',lookupResult(glossaryExample.glossary[0],glossaryExample,{demo:true}));return;}
+  const c=glossaryUI.demo?glossaryExample:glossaryCourse(),entry=c?.glossary?.find(item=>item.id===key);
+  if(!c)return;
+  if(action==='glossary-flash'||action==='glossary-flash-instead'){
+    if(dialog.open)dialog.close();startGlossaryPractice('flash',flashcards(c),c.id);return;
+  }
+  if(action==='glossary-generate'){
+    if(glossaryUI.demo){startGlossaryPractice('ai',exampleExercises(),c.id);return;}
+    const {entries,enough}=practiceInputs(c);
+    if(!enough){startGlossaryPractice('flash',flashcards(c),c.id);return;}
+    openDialog('Generate vocabulary practice',`<form class="form-stack glossary-form" data-form="glossary-vocabulary" data-course="${e(c.id)}"><p>Choose exercises from ${entries.length} saved ${entries.length===1?'entry':'entries'} in <bdi>${e(c.name)}</bdi>. Answers use your saved meanings, not new definitions.</p><label class="check consent"><input type="checkbox" name="consent" required> Send the selected terms, short excerpts, and saved meanings to the configured AI provider.</label><div class="actions glossary-actions"><button class="btn primary">Generate exercises</button>${act('glossary-flash-instead','Use flashcards instead','text')}</div><p class="form-error" role="alert"></p><p data-working role="status" class="muted"></p></form>`);return;
+  }
+  if(!glossaryUI.demo){
+    if(action==='glossary-source'&&entry){
+      const source=resolveGlossarySource(c,entry);
+      if(source){openReader(c.id,source.section.id);document.querySelector(`[data-reader-source="${source.paragraphIndex}"]`)?.focus();}
+      else notify('The original location is unavailable. The saved excerpt is still in your glossary.');
+      return;
+    }
+    if(action==='glossary-lab'||action==='glossary-concept'&&entry){
+      choose(c.id);
+      const linked=entry&&glossaryConceptIds(c,entry)[0];
+      if(linked&&!activeLabRun(lab,c.id,'learn'))courseLab(c).conceptId=linked;
+      go('lab',{stage:'learn'});return;
+    }
+    if(action==='glossary-remove'&&entry){confirm('Remove this glossary entry?',`Remove “${entry.term}” and its vocabulary review history? The original reading and course mastery stay unchanged.`,'glossary-remove-confirm','Remove entry',entry.id);return;}
+    if(action==='glossary-remove-confirm'&&entry){
+      if(replaceGlossary(c,c.glossary.filter(x=>x!==entry))){glossaryUI.run=null;exercisePlans.clear();dialog.close();renderGlossaryPractice('#glossary-heading');notify('Glossary entry removed.');}
+      return;
+    }
+  }
+  const run=glossaryUI.run,q=run?.items[run.index];
+  if(run?.courseId!==c.id)return;
+  if(action==='glossary-end'){glossaryUI.run=null;renderGlossaryPractice('[data-do="glossary-flash"]');return;}
+  if(!q)return;
+  if(action==='glossary-flip'&&!run.revealed){
+    if(recordGlossaryPractice(run,q.entry,undefined,true)){run.revealed=true;renderGlossaryPractice('[data-do="glossary-rate"]');}
+    return;
+  }
+  if(!run.revealed&&run.answer===null)return;
+  if(action==='glossary-rate'&&recordGlossaryPractice(run,q.entry,el.dataset.status,false)){
+    run.status=el.dataset.status;
+    if(!glossaryUI.demo)notify(`Review status: ${run.status}.`);
+    renderGlossaryPractice(`[data-do="glossary-rate"][data-status="${run.status}"]`);
+  }
+  if(action==='glossary-next'){run.index++;run.revealed=false;run.answer=null;run.status=null;renderGlossaryPractice();}
+}
 function go(next,opts={}){
   view=normalizeView(next);
+  clearSelectionDraft();
   if(opts.stage&&active())setLabStage(lab,active().id,opts.stage);
   lab.view=view;
   saveLabState(lab);
@@ -79,7 +265,16 @@ function choose(courseId){
     persist();
   }
 }
-function openReader(courseId){choose(courseId);if(active())countSection();go('reader');}
+function openReader(courseId,sectionId){
+  choose(courseId);
+  const c=active();
+  if(c){
+    const index=sectionId?c.sections.findIndex(s=>s.id===sectionId):-1;
+    if(index>=0&&index!==section){section=index;selectedTerm=null;revealed=new Set();}
+    countSection();
+  }
+  go('reader');
+}
 function countSection(){
   const c=active(),s=c?.sections[section];if(!s||countedSections.has(s.id))return;
   countedSections.add(s.id);
@@ -87,6 +282,7 @@ function countSection(){
   persist();
 }
 function render(){
+  readerCandidate=null;lookupPointer=null;
   const content={overview,courses,reader,lab:assessment,dictionary,progress,settings}[view]||overview;
   const crumbTitle=view==='reader'?'Course reader':nav[view]?.[0]||'Overview';
   app.innerHTML=`<div class="shell"><aside id="primary-nav" class="sidebar ${navOpen?'open':''}"><a class="wordmark" href="#overview" data-go="overview"><span class="brand-icon">${icon('languages')}</span><span>AcadeLingo<small>Study workspace</small></span></a><nav aria-label="Study workspace">${Object.entries(nav).map(([k,[name,glyph]])=>`<a href="#${k}" data-go="${k}" ${view===k||view==='reader'&&k==='courses'?'aria-current="page"':''}>${icon(glyph)}${name}</a>`).join('')}</nav><div class="sidebar-foot"><span class="tile-icon">${icon('globe')}</span><div><strong>Learn beyond language barriers</strong><small>Progress saved on this device</small></div></div></aside><div class="workspace"><header class="topbar"><div class="crumb"><button class="icon-btn menu-btn" type="button" data-do="menu" aria-expanded="${navOpen}" aria-controls="primary-nav" aria-label="Toggle navigation">${icon('menu')}</button><span>Workspace</span><span aria-hidden="true">${icon('chevron-right')}</span><strong>${crumbTitle}</strong></div><button type="button" data-do="demo" class="top-demo">${icon('globe')}<span>Sample courses</span></button></header><main id="main" tabindex="-1" class="main ${view==='reader'?'wide':''}">${content()}</main></div></div>`;
@@ -169,7 +365,7 @@ function renderParagraph(p,c,display,termLevels){
     const t=lookup.get(hit[0]);const k=t.id;
     const auto=display===2||display===0&&termLevels.get(t.id)<=2;
     const show=auto&&!seen.has(k)||revealed.has(k)&&!seen.has(k);
-    html+=e(p.original.slice(offset,hit.index))+`<button type="button" class="inline-term ${show?'glossed':''}" data-do="reader-term" data-id="${e(k)}" aria-label="${e(`${t.original}${show?`: ${t.translation}`:' — show term help'}`)}">${e(t.original)}</button>${show?` <bdi class="inline-gloss" ${lang(c.preferred)}>${e(t.translation)}</bdi>`:''}`;
+    html+=e(p.original.slice(offset,hit.index))+`<button type="button" class="inline-term ${show?'glossed':''}" data-do="reader-term" data-id="${e(k)}" aria-label="${e(`${t.original}${show?`: ${t.translation}`:' — show term help'}`)}">${e(t.original)}</button>${show?`<span data-lookup-decoration> <bdi class="inline-gloss" ${lang(c.preferred)}>${e(t.translation)}</bdi></span>`:''}`;
     seen.add(k);offset=hit.index+hit[0].length;
   }
   return html+e(p.original.slice(offset));
@@ -183,7 +379,8 @@ function reader(){
   ${row?`<div class="reader-context surface"><span>Recommended next: <strong>${e(row.route.name)}</strong> · <bdi ${lang(c.preferred)}>${e(row.preferredTitle)}</bdi></span>${act('continue-path','Open in Learning Lab','text','arrow-right',pathScope(row))}</div>`:''}
   ${!s?empty('file-text','Add your first reading','Upload a text-based PDF or text file, or paste source notes.',act('import-material','Add material','primary','upload')):`<div class="reader-layout"><aside class="reader-nav surface"><details ${panelOpen()}><summary>Contents</summary><ol>${c.sections.map((x,i)=>`<li><button data-do="section" data-index="${i}" ${section===i?'aria-current="location"':''} dir="auto">${e(x.title)}</button></li>`).join('')}</ol></details><div class="reader-actions">${act('lab-stage','Diagnose','text','flask-conical','data-stage="diagnose"')}${act('lab-stage','Learn','text','book-marked','data-stage="learn"')}</div></aside>
   <article class="reading surface"><div class="reading-control"><span class="tag" dir="auto">${e(s.ref)}</span><label>Language support<select data-change="level">${LEVELS.map((l,i)=>`<option value="${i}" ${level===i?'selected':''}>${l}</option>`).join('')}</select></label></div><h2 dir="auto">${e(s.title)}</h2><p class="muted reading-mode">${['Support fades per term as you answer new questions independently. Switch to On demand or Full bilingual any time to request translation.','Read each original paragraph alongside its translation.','Show translations for key terms that are not independent yet.','Open a term only when you need a translation.','Original text only. Switch support modes any time.'][level]}</p>
-  ${s.paragraphs.map(p=>`<div class="paragraph ${level===1?'bilingual':''}"><div>${p.ref&&p.ref!==s.ref?`<small class="muted" dir="auto">${e(p.ref)}</small>`:''}<p class="source-text" ${lang(c.target)}>${renderParagraph(p,c,level,termLevels)}</p></div>${level===1?`<div class="translated"><p ${lang(c.preferred)}>${e(p.translation||'Translation is not available for this material yet.')}</p>${p.uncertainty?`<small>Translation note: ${e(p.uncertainty)}</small>`:''}</div>`:''}</div>`).join('')}
+  <div class="lookup-toolbar"><div class="actions">${act('lookup-open','Look up term','secondary','languages','aria-describedby="lookup-hint"')}${act('open-glossary','Glossary & practice','text','book-open',`data-id="${e(c.id)}"`)}</div><p id="lookup-hint" data-lookup-hint class="muted">Select a word or phrase in the reading, or open Look up term to enter one.</p></div>
+  ${s.paragraphs.map((p,i)=>`<div class="paragraph ${level===1?'bilingual':''}"><div>${p.ref&&p.ref!==s.ref?`<small class="muted" dir="auto">${e(p.ref)}</small>`:''}<p class="source-text" data-reader-source="${i}" tabindex="-1" ${lang(c.target)}>${renderParagraph(p,c,level,termLevels)}</p><div class="lookup-local">${act('lookup-open','Look up selection','secondary','languages',`hidden data-lookup-index="${i}"`)}</div></div>${level===1?`<div class="translated"><p ${lang(c.preferred)}>${e(p.translation||'Translation is not available for this material yet.')}</p>${p.uncertainty?`<small>Translation note: ${e(p.uncertainty)}</small>`:''}</div>`:''}</div>`).join('')}
   <div class="reading-end">${section>0?act('section','Previous section','secondary','',`data-index="${section-1}"`):''}${section<c.sections.length-1?act('section','Next section','secondary','arrow-right',`data-index="${section+1}"`):act('lab-stage','Practice in Learning Lab','primary','arrow-right','data-stage="learn"')}</div></article>
   <aside class="reader-side surface"><details ${panelOpen()}><summary>Terminology</summary>${term?`<div class="term-focus"><h3 ${lang(c.target)}>${e(term.original)}</h3><p ${lang(c.preferred)}>${e(term.translation)} · ${e(term.definition)}</p>${status(term)}</div>`:''}${level===4?'<p class="muted">Switch support modes to see terminology.</p>':relevant.length?`<ul class="glossary-list">${relevant.filter(t=>level!==0||termLevels.get(t.id)<4).map(t=>`<li><button data-do="reader-term" data-id="${e(t.id)}" ${lang(c.target)}>${e(t.original)}</button>${status(t)}</li>`).join('')||'<li>All supported terms in this section are independent.</li>'}</ul>`:'<p class="muted">No saved terms in this section.</p>'}</details><p class="muted">${c.terms.filter(t=>termLevels.get(t.id)===4).length} of ${c.terms.length} terms independent</p></aside></div>`}
   ${c.materials.length?`<details class="surface block material-list"><summary>Source material ${c.materials.length===1?'(1 item)':`(${c.materials.length} items)`}</summary>${c.materials.map(m=>`<div class="material-row"><div><strong dir="auto">${e(m.title)}</strong><small>${m.pages.length} text ${m.pages.length===1?'entry':'entries'} · ${c.sample?'Original sample':m.processed?'AI learning aids generated':'Original only'}</small></div>${!c.sample&&!m.processed?act('analyze','Generate learning aids','secondary','languages',`data-id="${e(m.id)}"`):''}</div>`).join('')}${c.objectives?.length?`<h3>Learning objectives</h3><ul>${c.objectives.map(o=>`<li ${lang(c.preferred)}>${e(o)}</li>`).join('')}</ul>`:''}</details>`:''}`;
@@ -285,11 +482,11 @@ function diagnoseSetupView(c,row,rows){
 function learnStageView(c,row,rows,cl){
   if(!row){
     const fallbackPool=bankFor(c,cl.practiceMode||'review');
-    return `<section class="surface lab-intro"><p class="card-meta">Stage 2 · Learn</p><h2>Focused practice</h2><p>Practice target-language terminology and reading before taking a transfer check.</p><div class="actions">${fallbackPool.length?act('learn-practice','Start targeted practice','primary','arrow-right'):act('read','Open course','primary','book-open',`data-id="${e(c.id)}"`)}</div></section>`;
+    return `<section class="surface lab-intro"><p class="card-meta">Stage 2 · Learn</p><h2>Focused practice</h2><p>Practice target-language terminology and reading before taking a transfer check.</p><div class="actions">${fallbackPool.length?act('learn-practice','Start targeted practice','primary','arrow-right'):act('read','Open course','primary','book-open',`data-id="${e(c.id)}"`)}${act('open-glossary','Review glossary vocabulary','text','book-open',`data-id="${e(c.id)}"`)}</div></section>`;
   }
   const termLevels=new Map(c.terms.map(t=>[t.id,adaptiveTerm(t,rows)]));
   const linkedTerms=c.terms.filter(t=>row.termIds.includes(t.id));
-  const matchSection=c.sections.find(s=>row.sourceRefs.includes(s.ref)||s.paragraphs.some(p=>row.sourceRefs.includes(p.ref)))||c.sections[0];
+  const matchSection=learningExcerptSection(c,row);
   const excerptParagraphs=matchSection?matchSection.paragraphs.slice(0,2):[];
   const fadedCount=linkedTerms.filter(t=>termLevels.get(t.id)===4).length;
   const practiceName=MODES[cl.practiceMode]||'Targeted review';
@@ -309,8 +506,9 @@ function learnStageView(c,row,rows,cl){
         <label>Language support<select data-change="level">${LEVELS.map((l,i)=>`<option value="${i}" ${level===i?'selected':''}>${e(l)}</option>`).join('')}</select></label>
       </div>
       ${excerptParagraphs.map(p=>`<div class="paragraph ${level===1?'bilingual':''}"><p class="source-text" ${lang(c.target)}>${renderParagraph(p,c,level,termLevels)}</p>${level===1?`<div class="translated"><p ${lang(c.preferred)}>${e(p.translation||'Translation is not available for this material yet.')}</p></div>`:''}</div>`).join('')}
-      <p class="muted">${linkedTerms.length?`${fadedCount} of ${linkedTerms.length} linked terms faded automatically based on unassisted evidence.`:''} ${act('read','Open full reading','text','book-open',`data-id="${e(c.id)}"`)}</p>
+      <p class="muted">${linkedTerms.length?`${fadedCount} of ${linkedTerms.length} linked terms faded automatically based on unassisted evidence.`:''} ${act('read','Open full reading','text','book-open',`data-id="${e(c.id)}" data-section="${e(matchSection.id)}"`)}</p>
     </div>`:''}
+    <div class="actions">${act('open-glossary','Review glossary vocabulary','text','book-open',`data-id="${e(c.id)}"`)}</div>
     <details class="customize-box">
       <summary>Practice focus: ${e(practiceName)}</summary>
       <div class="customize-fields">
@@ -390,10 +588,12 @@ function assessment(){
 }
 
 function dictionary(){
+  const course=glossaryUI.demo?glossaryExample:glossaryCourse();
+  const personal=glossaryPanel({courses:state.courses,course,query:glossaryUI.query,demo:glossaryUI.demo,run:glossaryUI.run?.courseId===course?.id?glossaryUI.run:null,enough:!glossaryUI.demo&&course?practiceInputs(course).enough:false});
   const all=state.courses.flatMap(c=>c.terms.map(t=>({c,t})));const q=dict.query.toLocaleLowerCase().trim();
   const entries=all.filter(({c,t})=>(!dict.course||c.id===dict.course)&&(!dict.subject||c.subject===dict.subject)&&(!dict.language||c.target===dict.language)&&(!dict.status||termRecord(t).status===dict.status)&&(!dict.due||isDue(t))&&(!q||[t.original,t.translation,t.definition].some(s=>s.toLocaleLowerCase().includes(q))));
   const filter=(k,name,values)=>`<label>${name}<select data-dict="${k}"><option value="">All</option>${[...new Set(values)].sort().map(v=>`<option ${dict[k]===v?'selected':''} value="${e(v)}">${e(v)}</option>`).join('')}</select></label>`;
-  return `${heading('Academic Dictionary','Keep the meaning tied to the subject and the original source.',state.courses.length?act('new-term','Add term','primary','plus'):'')}${state.courses.length?`<div class="surface filters"><label class="query">Search terms<input type="text" data-dict="query" value="${e(dict.query)}" placeholder="Search a term or definition"></label><label>Course<select data-dict="course"><option value="">All</option>${state.courses.map(c=>courseOption(c,dict.course)).join('')}</select></label>${filter('subject','Subject',state.courses.map(c=>c.subject))}${filter('language','Target language',state.courses.map(c=>c.target))}${filter('status','Mastery',STATUSES)}<label class="check"><input type="checkbox" data-dict="due" ${dict.due?'checked':''}> Due only</label></div><div class="dictionary-grid">${entries.map(({c,t})=>{const r=termRecord(t);return `<article class="surface term-card"><div class="card-top"><span class="card-meta" dir="auto">${e(c.name)}</span>${status(t)}</div><h2 ${lang(c.target)}>${e(t.original)}</h2><p class="term-translation" ${lang(c.preferred)}>${e(t.translation)}</p><p ${lang(c.preferred)}>${e(t.definition)}</p>${t.example?`<blockquote ${lang(c.target)}>${e(t.example)}</blockquote>`:''}<p class="muted" dir="auto">Source: ${e(t.ref||'Manually added')}</p><details><summary>Review history</summary><p>${r.independent} independent correct · ${r.assisted} assisted correct · ${r.incorrect} incorrect</p><p>Last: ${date(r.lastReview)} · Next: ${date(r.nextReview)} · ${r.requests} reading help requests · ${r.encounters} reading encounters</p></details><div class="actions">${act('review-term','Review','secondary','book-marked',`data-id="${e(t.id)}" data-course="${e(c.id)}"`)}${act('speak','Pronounce','text','headphones',`data-id="${e(t.id)}" data-course="${e(c.id)}"`)}${act('edit-term','Edit','text','',`data-id="${e(t.id)}" data-course="${e(c.id)}"`)}</div></article>`;}).join('')}</div>${entries.length?'':empty('search','No matching terms','Clear your filters or add a term from your course material.')}`:noCourse()}`;
+  return `${heading('Academic Dictionary','Keep the meaning tied to the subject and the original source.',state.courses.length?act('new-term','Add term','primary','plus'):'')}${personal}${state.courses.length?'<h2 class="dictionary-bank-heading">Course terminology</h2>':''}${state.courses.length?`<div class="surface filters"><label class="query">Search terms<input type="text" data-dict="query" value="${e(dict.query)}" placeholder="Search a term or definition"></label><label>Course<select data-dict="course"><option value="">All</option>${state.courses.map(c=>courseOption(c,dict.course)).join('')}</select></label>${filter('subject','Subject',state.courses.map(c=>c.subject))}${filter('language','Target language',state.courses.map(c=>c.target))}${filter('status','Mastery',STATUSES)}<label class="check"><input type="checkbox" data-dict="due" ${dict.due?'checked':''}> Due only</label></div><div class="dictionary-grid">${entries.map(({c,t})=>{const r=termRecord(t);return `<article class="surface term-card"><div class="card-top"><span class="card-meta" dir="auto">${e(c.name)}</span>${status(t)}</div><h2 ${lang(c.target)}>${e(t.original)}</h2><p class="term-translation" ${lang(c.preferred)}>${e(t.translation)}</p><p ${lang(c.preferred)}>${e(t.definition)}</p>${t.example?`<blockquote ${lang(c.target)}>${e(t.example)}</blockquote>`:''}<p class="muted" dir="auto">Source: ${e(t.ref||'Manually added')}</p><details><summary>Review history</summary><p>${r.independent} independent correct · ${r.assisted} assisted correct · ${r.incorrect} incorrect</p><p>Last: ${date(r.lastReview)} · Next: ${date(r.nextReview)} · ${r.requests} reading help requests · ${r.encounters} reading encounters</p></details><div class="actions">${act('review-term','Review','secondary','book-marked',`data-id="${e(t.id)}" data-course="${e(c.id)}"`)}${act('speak','Pronounce','text','headphones',`data-id="${e(t.id)}" data-course="${e(c.id)}"`)}${act('edit-term','Edit','text','',`data-id="${e(t.id)}" data-course="${e(c.id)}"`)}</div></article>`;}).join('')}</div>${entries.length?'':empty('search','No matching terms','Clear your filters or add a term from your course material.')}`:noCourse()}`;
 }
 
 function progress(){
@@ -447,7 +647,10 @@ async function generateMaterial(c,m,form){
   if(m.processed)throw new Error('This material already has generated learning aids.');
   try{
     const result=await analyzeMaterial(c,m,(i,n)=>working(form,`Generating learning aids: part ${i} of ${n}…`));
-    c.sections=c.sections.filter(s=>s.materialId!==m.id).concat(result.sections);
+    const first=c.sections.findIndex(s=>s.materialId===m.id);
+    const before=c.sections.slice(0,first<0?c.sections.length:first);
+    const after=first<0?[]:c.sections.slice(first).filter(s=>s.materialId!==m.id);
+    c.sections=[...before,...result.sections,...after];
     for(const key of ['concepts','terms','questions'])c[key].push(...result[key]);
     c.objectives=[...new Set([...(c.objectives||[]),...result.objectives])];m.processed=true;delete m.analysisCache;
   }finally{if(state.courses.includes(c))persist();}
@@ -472,11 +675,24 @@ async function submit(ev){
   const form=ev.target.closest('[data-form]');if(!form)return;
   ev.preventDefault();if(form.getAttribute('aria-busy')==='true')return;
   const data=new FormData(form),kind=form.dataset.form,c=state.courses.find(c=>c.id===form.dataset.course)||active();
+  if(kind==='contextual-lookup')return submitLookup(form,data);
+  if(kind==='glossary-vocabulary')return submitVocabulary(form,data);
+  if(kind==='glossary-answer'){
+    const run=glossaryUI.run,q=run?.items[run.index];
+    if(!q||run.type!=='ai'||run.answer!==null)return;
+    const answer=field(data,q.kind==='cloze'?'glossaryTyped':'glossaryChoice');
+    if(!answer||q.kind==='meaning'&&!q.options.some(x=>x.id===answer))return;
+    if(recordGlossaryPractice(run,q.entry,undefined,true)){
+      run.answer=q.kind==='cloze'?glossaryKey(answer)===glossaryKey(q.entry.term):answer===q.entry.id;
+      run.correct+=Number(run.answer);renderGlossaryPractice('[data-practice-result]');
+    }
+    return;
+  }
   if(kind==='answer'){
     const n=data.get('choice'),written=field(data,'typed'),round=currentRun(),q=currentQ();
     if(!q||!round||(n===null&&!written))return;
     if(q.rubric&&written&&!c.sample&&data.has('consent')&&gradeWritten(written,q.rubric)===null)return busy(form,async()=>{
-      let result;try{result=await study(c,{operation:'feedback',source:questionSource(c,q.ref),prompt:q.prompt,expected:q.rubric.expected,criteria:q.rubric.criteria,answer:written,responseLanguage:c.target});}catch{notify('Rubric feedback is unavailable. The response will be saved as uncertain.');}
+      let result;try{result=await study(c,feedbackPayload(c,q,written,c.target));}catch{notify('Rubric feedback is unavailable. The response will be saved as uncertain.');}
       if(round===currentRun()&&q===currentQ())saveAnswer(null,written,result);
     });
     saveAnswer(n===null?null:Number(n),written);return;
@@ -502,7 +718,7 @@ async function submit(ev){
   if(kind==='backup')return busy(form,async()=>{
     const file=data.get('file');if(!file?.size||file.size>5*1024*1024)throw new Error('Choose a JSON backup no larger than 5 MB.');
     let imported;try{imported=JSON.parse(await file.text());}catch{throw new Error('Choose a valid JSON backup.');}
-    const next=validateBackup(imported);next.courses=next.courses.map(upgradeDemo);for(const course of next.courses)for(const m of course.materials)delete m.analysisCache;save(next);state=next;lab=resetLabState();level=0;section=0;revealed=new Set();countedSections=new Set();selectedTerm=null;dialog.close();go('overview');notify('Learning backup restored.');
+    const next=validateBackup(imported);next.courses=next.courses.map(upgradeDemo);for(const course of next.courses)for(const m of course.materials)delete m.analysisCache;save(next);state=next;resetGlossaryUI();lab=resetLabState();level=0;section=0;revealed=new Set();countedSections=new Set();selectedTerm=null;dialog.close();go('overview');notify('Learning backup restored.');
   });
   if(!c)return;
   if(kind==='material')return busy(form,async()=>{
@@ -519,21 +735,21 @@ async function submit(ev){
     if(!data.has('consent'))return;
     working(form,'Generating new questions…');
     const requested=form.dataset.mode,row=rowsFor(c).find(r=>r.id===form.dataset.concept);
-    const prior=bankFor(c,requested)[0];
-    const source=questionSource(c,row?.sourceRefs[0]||prior?.ref);if(!source.length)throw new Error('Import source material first.');
-    const refs=new Set(source.map(s=>s.ref));const related=c.questions.filter(q=>refs.has(q.ref));
+    const prior=row?null:bankFor(c,requested)[0];
+    const {source,sourceExcerpt}=questionContext(c,{sourceExcerpt:(row??prior)?.sourceExcerpt,refs:row?.sourceRefs??(prior?.ref?[prior.ref]:[])});
+    if(!source.length)throw new Error('The source excerpt is unavailable. Open the course to check its source material.');
+    const refs=new Set(source.map(s=>s.ref));
+    const related=c.questions.filter(q=>refs.has(q.ref)&&(!q.sourceExcerpt||q.sourceExcerpt.sectionId===sourceExcerpt.sectionId));
     const ids=new Set(related.map(q=>q.conceptId));
     const concepts=(row?[row]:c.concepts.filter(v=>ids.has(v.id)).sort((a,b)=>Number(b.id===prior?.conceptId)-Number(a.id===prior?.conceptId))).slice(0,15).map(({id,title})=>({id,title:title.slice(0,250)}));
-    const terms=c.terms.filter(t=>refs.has(t.ref)).slice(0,20).map(({id,original})=>({id,original}));
+    const terms=c.terms.filter(t=>source.some(s=>s.ref===t.ref&&s.original.includes(t.original))).slice(0,20).map(({id,original})=>({id,original}));
     if(!concepts.length)throw new Error('Generate learning aids for this source first.');
     const relevant=row?c.questions.filter(q=>q.conceptId===row.id):related;
     const avoid=[...relevant.filter(q=>q.mode!=='transfer').slice(-6),...relevant.filter(q=>q.mode==='transfer').slice(-6)].map(q=>[q.passage,q.prompt].filter(Boolean).join(' — ').slice(0,450));
     const cl=courseLab(c);
     const result=await study(c,{operation:'questions',source,terms,concepts,mode:requested,avoid,...(requested==='transfer'?{transferMode:form.dataset.task,writing:cl.transferWritten}:{})});
-    const seen=new Set(c.questions.map(itemKey));
-    const fresh=result.questions.filter(q=>{const key=itemKey(q);if(seen.has(key))return false;seen.add(key);return true;});
-    if(!fresh.length)throw new Error('The AI repeated existing questions. Try generating again.');
-    c.questions.push(...fresh.map(q=>({...normalizeQuestion(q),id:id()})));persist();dialog.close();
+    const fresh=freshGeneratedQuestions(result.questions,c.questions,byCourse(c),requested);
+    c.questions.push(...fresh.map(q=>({...normalizeQuestion(q),id:id(),sourceExcerpt})));persist();dialog.close();
     if(row){
       if(requested==='transfer')startTransfer(c,row);
       else if(requested==='diagnostic')startDiagnostic(c,row);
@@ -544,7 +760,7 @@ async function submit(ev){
   if(kind==='feedback')return busy(form,async()=>{
     const q=currentQ(),run=currentRun();if(!q||!run||q.manual||!data.has('consent'))return;
     const out=form.querySelector('[data-feedback]');out.textContent='Checking your explanation…';
-    const result=await study(c,{operation:'feedback',source:questionSource(c,q.ref),prompt:q.prompt,expected:q.options[q.correctIndex],answer:field(data,'answer')});
+    const result=await study(c,feedbackPayload(c,q,field(data,'answer')));
     run.feedback=`${result.assessment}: ${result.explanation}`;saveLabState(lab);out.textContent=run.feedback;
   });
 }
@@ -555,6 +771,7 @@ function click(ev){
   const picked=state.courses.find(x=>x.id===el.dataset.course);
   if(action==='menu'){navOpen=!navOpen;render();document.querySelector(navOpen?'.sidebar nav a':'.menu-btn')?.focus();return;}
   if(action==='close'){dialog.close();return;}
+  if(action==='lookup-open'||action==='save-lookup'||action==='open-glossary'||action.startsWith('glossary-')){glossaryAction(action,key,el);return;}
   if(action==='demo'){openSamples();return;}
   if(action==='demo-close'){guidedDemo=false;render();return;}
   if(action==='guided-demo'){
@@ -578,13 +795,14 @@ function click(ev){
   if(action==='delete-confirm'){
     state.courses=state.courses.filter(x=>x.id!==key);state.attempts=state.attempts.filter(a=>a.courseId!==key);
     clearCourseLab(lab,key);
+    if(glossaryUI.courseId===key||glossaryUI.run?.courseId===key)resetGlossaryUI();else{definitions.clear();exercisePlans.clear();}
     if(state.active===key)choose(state.courses[0]?.id||null);
     if(progressCourse===key)progressCourse='';if(dict.course===key)dict.course='';
     persist();dialog.close();go('courses');notify('Course deleted.');return;
   }
   if(action==='read'){
     if(!state.courses.some(x=>x.id===key)){const sample=demoCourses().find(x=>x.id===key);if(!sample)return;state.courses.push(sample);persist();}
-    if(dialog.open)dialog.close();openReader(key);return;
+    if(dialog.open)dialog.close();openReader(key,el.dataset.section);return;
   }
   if(action==='import-material'){importForm();return;}
   if(action==='analyze'&&c){aiDialog('Generate learning aids','analyze',c,`data-id="${e(key)}"`,'Source text is sent in small sections. Original text remains saved separately.','Generate learning aids');return;}
@@ -619,7 +837,7 @@ function click(ev){
   }
   if(action==='section'){section=Number(el.dataset.index);selectedTerm=null;revealed=new Set();countSection();render();document.querySelector('.reading h2')?.setAttribute('tabindex','-1');document.querySelector('.reading h2')?.focus();return;}
   if(action==='reader-term'&&c){
-    const t=c.terms.find(t=>t.id===key);if(!t||level===4)return;
+    const t=c.terms.find(t=>t.id===key);if(!t||level===4||(ev.detail>0&&el.classList.contains('inline-term')&&!window.getSelection()?.isCollapsed))return;
     const automatic=level===1||level===2&&supportFor(t)<4||level===0&&adaptiveTerm(t,rowsFor(c))<=2;
     if(!automatic&&!revealed.has(key)){t.record=termRecord(t);t.record.requests++;t.record.lastRequest=Date.now();persist();}
     selectedTerm=key;revealed.add(key);render();
@@ -657,11 +875,22 @@ function click(ev){
   if(action==='export'){const url=URL.createObjectURL(new Blob([JSON.stringify(state,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='acadelingo-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1500);notify('Backup exported.');return;}
   if(action==='backup'){openDialog('Import learning data','<form data-form="backup" class="form-stack"><p>Importing a compatible backup replaces the learning data in this browser. Export a copy first if you want to keep it.</p><label>Backup file<input type="file" accept=".json,application/json" name="file" required></label><label class="check"><input type="checkbox" required> Replace existing local data</label><button class="btn primary">Import and replace</button><p class="form-error" role="alert"></p></form>');return;}
   if(action==='reset'){confirm('Reset all local data?','This permanently clears the workspace in this browser. Export a backup first if you want to keep it.','reset-confirm','Reset local data');return;}
-  if(action==='reset-confirm'){state=blank();lab=resetLabState();section=0;level=0;guidedDemo=false;demoOpenedBridge=false;demoOpenedFading=false;revealed=new Set();selectedTerm=null;countedSections=new Set();dict={query:'',course:'',subject:'',language:'',status:'',due:false};progressCourse='';sessionStorage.removeItem('acadelingo-live-code');persist();dialog.close();go('overview');notify('Local data reset.');return;}
+  if(action==='reset-confirm'){state=blank();resetGlossaryUI();lab=resetLabState();section=0;level=0;guidedDemo=false;demoOpenedBridge=false;demoOpenedFading=false;revealed=new Set();selectedTerm=null;countedSections=new Set();dict={query:'',course:'',subject:'',language:'',status:'',due:false};progressCourse='';sessionStorage.removeItem('acadelingo-live-code');persist();dialog.close();go('overview');notify('Local data reset.');return;}
   if(nav[action]){go(action);}
 }
 function change(ev){
   const el=ev.target,c=active();
+  if(el.dataset.change==='glossary-course'){
+    Object.assign(glossaryUI,{courseId:el.value,run:null});renderGlossaryPractice('[data-change="glossary-course"]');return;
+  }
+  if(el.dataset.change==='glossary-status'){
+    const c=glossaryCourse(),entry=c?.glossary?.find(x=>x.id===el.dataset.id);
+    if(entry){
+      if(replaceGlossary(c,c.glossary.map(x=>x===entry?reviewGlossary(x,{status:el.value}):x)))el.closest('.glossary-entry').querySelector('summary .tag').textContent=el.value;
+      else el.value=entry.status;
+    }
+    return;
+  }
   if(el.dataset.mastery){mapFilters[el.dataset.mastery]=el.value;render();document.querySelector(`[data-mastery="${el.dataset.mastery}"]`)?.focus();return;}
   if(el.dataset.change==='lab-concept'&&c){courseLab(c).conceptId=el.value;saveLabState(lab);render();document.querySelector('[data-change="lab-concept"]')?.focus();return;}
   if(el.dataset.change==='transfer-concept'&&c){courseLab(c).conceptId=el.value;saveLabState(lab);render();document.querySelector('[data-change="transfer-concept"]')?.focus();return;}
@@ -692,10 +921,30 @@ function change(ev){
   if(el.dataset.change==='progress'){progressCourse=el.value;render();document.querySelector('[data-change="progress"]')?.focus();return;}
   if(el.dataset.dict){dict[el.dataset.dict]=el.type==='checkbox'?el.checked:el.value;render();document.querySelector(`[data-dict="${el.dataset.dict}"]`)?.focus();}
 }
+document.addEventListener('selectionchange',()=>{
+  if(view!=='reader'||dialog.open||lookupPointer)return;
+  readerCandidate=snapshotReaderSelection();updateLookupBar();
+});
+app.addEventListener('pointerdown',ev=>{
+  const button=ev.target.closest('[data-do="lookup-open"]');
+  lookupPointer=button?{button,candidate:snapshotReaderSelection()??readerCandidate}:null;
+});
+app.addEventListener('pointercancel',()=>{lookupPointer=null;});
+app.addEventListener('pointerup',ev=>{if(lookupPointer&&!lookupPointer.button.contains(ev.target))lookupPointer=null;});
+dialog.addEventListener('close',()=>{
+  if(dialog.open)return;
+  const previous=lookupReturn;
+  lookupScope=null;lookupDraft=null;lookupReturn=null;
+  if(view==='reader'&&previous){
+    readerCandidate=null;updateLookupBar();
+    (previous.isConnected&&!previous.hidden?previous:app.querySelector('.lookup-toolbar [data-do="lookup-open"]'))?.focus({preventScroll:true});
+  }
+});
 app.addEventListener('click',click);dialog.addEventListener('click',click);
 app.addEventListener('submit',submit);dialog.addEventListener('submit',submit);
 app.addEventListener('change',change);dialog.addEventListener('change',change);
 app.addEventListener('input',ev=>{
+  if(ev.target.hasAttribute('data-glossary-search')){glossaryUI.query=ev.target.value;updateGlossaryView();return;}
   if(ev.target.name==='typed'){const run=currentRun();if(run){run.draft=ev.target.value;saveLabState(lab);}return;}
   if(ev.target.dataset.dict!=='query')return;
   const caret=ev.target.selectionStart;dict.query=ev.target.value;render();const next=app.querySelector('[data-dict="query"]');next?.focus();if(caret!==null)next?.setSelectionRange(caret,caret);

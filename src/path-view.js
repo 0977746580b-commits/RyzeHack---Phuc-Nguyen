@@ -8,10 +8,17 @@ const evidenceLabel=m=>`${m.correct}/${m.total} unassisted correct across ${m.se
 const track=m=>`<strong>${m.status}</strong><small>${evidenceLabel(m)}</small>`;
 const scope = row => `data-id="${e(row.id)}"`;
 
+export function learningExcerptSection(course,row){
+  if(row.sourceExcerpt)return course.sections.find(s=>s.id===row.sourceExcerpt.sectionId);
+  return course.sections.find(s=>row.sourceRefs.includes(s.ref)||s.paragraphs.some(p=>row.sourceRefs.includes(p.ref)))??course.sections[0];
+}
+
 export function gapReason(row) {
   if (!row) return '';
-  if (row.gap === 'Knowledge Gap' && row.literacy.status === 'Demonstrated') {
-    return 'Target-language recognition is stronger than preferred-language concept application. Recognition alone does not establish understanding.';
+  if (row.gap === 'Knowledge Gap') {
+    return row.literacy.status === 'Demonstrated'
+      ? 'Target-language recognition is stronger than preferred-language concept application. Recognition alone does not establish understanding.'
+      : 'Target-language application is stronger than preferred-language concept application. Practice applying the concept in your preferred language.';
   }
   if (row.gap === 'Insufficient Evidence') {
     return 'The two tracks do not yet show a stable pattern. Collect distinct unassisted answers across at least two rounds.';
@@ -67,22 +74,20 @@ export function transferSummary(c,row,attempts,history){
   const assistedN=attempts.filter(a=>a.assistance>0&&typeof a.correct==='boolean').length;
   const tracks=[['knowledge','Concept Mastery'],['language','Language Mastery'],['gap','Provisional barrier']];
   const langBarrier = row
-    ? (row.language.status==='Demonstrated' && t.assistance[1]+t.assistance[2]===0
-        ? 'None observed in the assessed target-language items.'
-        : row.language.status==='Demonstrated'
-          ? `Target mastery demonstrated, though translation support was requested (${t.assistance[1]} key terms, ${t.assistance[2]} full translation).`
-          : `${row.language.status} (${row.language.correct}/${row.language.total} unassisted target-language items).`)
+    ? `${e(row.language.status)} (${row.language.correct}/${row.language.total} unassisted target-language items across rounds).`
     : 'Not enough evidence yet.';
   const conceptBarrier = row
     ? (row.knowledge.status==='Demonstrated'
         ? `Concept understood in ${e(c.preferred)} (${row.knowledge.correct}/${row.knowledge.total} unassisted).`
         : `${row.knowledge.status} in ${e(c.preferred)} (${row.knowledge.correct}/${row.knowledge.total} unassisted).`)
     : 'Not enough evidence yet.';
-  const nextStep = row
-    ? (row.gap==='Independent'
-        ? 'Concept and target-language transfer are demonstrated. Choose another concept or explore Academic Reading.'
-        : row.route.activity)
-    : 'Complete a diagnostic round to choose the next learning route.';
+  const nextStep = !independentN
+    ? 'This round has no gradable, independent first responses. Try a fresh transfer task without support to collect evidence.'
+    : row?.gap==='Independent'
+      ? (t.independentCorrect===independentN
+          ? 'All gradable independent first responses were correct in this round. Try another fresh task or choose a different concept.'
+          : 'Review the missed transfer items, then try a fresh scenario before drawing conclusions from this round.')
+      : row?.route.activity ?? 'Complete a diagnostic round to choose the next learning route.';
 
   return {
     summaryHtml: `<div class="transfer-summary">
@@ -90,8 +95,8 @@ export function transferSummary(c,row,attempts,history){
       <dl class="summary-grid">
         <div><dt>Independent correct</dt><dd>${t.independentCorrect}/${independentN}${t.uncertain?` · ${t.uncertain} uncertain`:''}</dd></div>
         <div><dt>Assisted responses</dt><dd>${t.assistedCorrect}/${assistedN}${assistedN?` (${t.assistance[1]} key terms, ${t.assistance[2]} full)`:''}</dd></div>
-        <div><dt>Remaining language barriers</dt><dd>${langBarrier}</dd></div>
-        <div><dt>Remaining conceptual barriers</dt><dd>${conceptBarrier}</dd></div>
+        <div><dt>Language track across rounds</dt><dd>${langBarrier}</dd></div>
+        <div><dt>Concept track across rounds</dt><dd>${conceptBarrier}</dd></div>
       </dl>
       <p class="next-action-note"><strong>Recommended next action:</strong> ${e(nextStep)}</p>
     </div>`,

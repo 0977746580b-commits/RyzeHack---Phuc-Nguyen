@@ -50,17 +50,57 @@ These choices are only a presenter script. The sample itself starts empty and ne
 
 ## Live AI (optional for the sample demo)
 
-Live AI uses the [developer API](https://platform.openai.com/api-keys), not a free or paid chat subscription. The API needs its own key and available quota; usage is billed separately. For local development, copy `.env.example` to `.env.local`, set `AI_API_KEY`, and restart the dev server. Do not paste the key into the app or commit it to Git. The bundled Guided Demo and local source reading do not need a key.
+Live AI needs a developer API key for the selected provider and available quota; a chat subscription does not supply an API key. For local development and hackathon testing, **Groq** (`openai/gpt-oss-120b`) is the intended primary provider, while **OpenAI** (`gpt-4.1-mini`, the existing Responses API default when `AI_BASE_URL` is unset) remains an optional alternative. Copy [`.env.example`](.env.example) to `.env.local`, set `AI_API_KEY`, and restart Vite. Do not paste the key into the app or commit it to Git. Learners do not need a provider account or key, and the Guided Demo and local source reading work without live AI.
 
 | Server environment variable | Purpose |
 | --- | --- |
-| `AI_API_KEY` | Required for live generation. Set it on the server; never use a `VITE_` prefix. |
-| `AI_STUDY_MODEL` | Optional override for the default mini model in [`.env.example`](.env.example). Use a model with strict structured output support. |
+| `AI_API_KEY` | Required for live generation. Use a key issued by the selected provider (Groq for the primary local/hackathon setup, or OpenAI if switching); never use a `VITE_` prefix. |
+| `AI_BASE_URL` | Primary local/hackathon setup in [`.env.example`](.env.example): `https://api.groq.com/openai/v1`. For OpenAI instead, set `https://api.openai.com/v1` (unset or blank keeps the existing OpenAI Responses API default). Use the base, not the full `/responses` URL. Only these two HTTPS bases are accepted. |
+| `AI_STUDY_MODEL` | Initial candidate model on Groq: `openai/gpt-oss-120b` (also used if `AI_BASE_URL` is Groq and `AI_STUDY_MODEL` is unset). For OpenAI, leave blank to use `gpt-4.1-mini` or set another OpenAI model with strict JSON Schema support. |
 | `AI_ACCESS_CODE` | Optional shared passcode to protect a public preview from unsolicited model calls. Enter it in **Settings → Live AI access**. The browser only keeps the code for the current tab. |
 
-The app confirms consent for each live operation, then sends relevant source excerpts and request context to `/api/study`. The server requests strict JSON, opts out of API response storage (`store: false`), and checks model outputs against schema, IDs, and source references before returning them. The built-in per-instance request limit is best-effort, not a substitute for a shared code, platform rate limits, or a provider spend cap.
+**Primary local/hackathon setup (Groq):** keep `AI_BASE_URL=https://api.groq.com/openai/v1` and `AI_STUDY_MODEL=openai/gpt-oss-120b` from [`.env.example`](.env.example) and set `AI_API_KEY` to a Groq API key. **Switch to OpenAI (alternative):** set `AI_BASE_URL=https://api.openai.com/v1` (or omit it), remove or replace `AI_STUDY_MODEL` with an OpenAI model (blank defaults to `gpt-4.1-mini`), and set `AI_API_KEY` to an [OpenAI API key](https://platform.openai.com/api-keys). **No automatic fallback:** if Groq fails (rate limit, timeout, schema, or HTTP error), AcadeLingo returns an explicit error and never falls back to OpenAI automatically. Hosted production deployments keep their existing environment variables unless an operator chooses to configure them.
+
+The app confirms consent for each live operation before sending relevant excerpts and request context to `/api/study`. Both routes send the same operation-specific JSON Schema and enforce the same local schema, source, and study-rule checks. OpenAI additionally receives `store: false` and `text.format.strict: true`. Groq's [Responses beta guide](https://console.groq.com/docs/responses-api) does not document `strict` in this format and lists `store` as unsupported, so neither is sent to Groq. Its [strict Structured Outputs guide](https://console.groq.com/docs/structured-outputs) covers Chat Completions, not Responses. Both Groq and OpenAI Responses routes are tested with mocks, not live: nested schema support and available output budget on Groq can depend on the model (`openai/gpt-oss-120b` is the initial candidate), and omitting `store` is not a retention guarantee.
+
+Errors distinguish provider failures, unreadable JSON, schema violations and study-rule violations. A conservative script check rejects clear script swaps on supported language pairs, but does not establish fluency, semantic translation accuracy, or teaching quality. The built-in per-instance request limit is best-effort, not a substitute for a shared code, platform rate limits, or a provider spend cap.
+
+### Local Groq error diagnostics (opt-in)
+
+Add `AI_GROQ_DEV_DIAGNOSTICS=1` to your ignored `.env.local` and restart `npm run dev` to enable diagnostics. To disable them, remove the flag or set it to `0` and restart Vite. If you set it in the shell instead, unset it there as well; shell values take precedence. Do not use a `VITE_` prefix. Diagnostics are off by default and are not used by Vite preview, production builds, or the hosted API.
+
+An unsuccessful Groq HTTP response can produce one line in the Vite terminal, for example:
+
+```text
+[study:groq] {"upstreamStatus":429,"errorCode":"rate_limit_exceeded","errorType":"rate_limit_error","requestId":"req_01arz3ndektsv4rrffq69g5fav","rateLimit":{"x-ratelimit-remaining-requests":0,"x-ratelimit-reset-requests":"2s","retry-after":2}}
+```
+
+Unknown codes/types, missing or invalid request IDs, and unrecognized or malformed header values are omitted. Only `Retry-After` and request/token limit, remaining, and reset headers can appear. No raw provider message, request or response body, credentials, prompts, or source text is logged. Enabling the flag does not make or retry any requests, and does not change the browser response.
+
+### Local lookup validation diagnostics (opt-in)
+
+Set `AI_LOOKUP_DEV_DIAGNOSTICS=1` in the ignored `.env.local` and restart Vite in development mode. Remove it or set it to `0` and restart to disable it; unset any shell override too. This server-only flag is independent of `AI_GROQ_DEV_DIAGNOSTICS`, off by default, and not used in preview or the hosted API.
+
+A rejected lookup can print a line such as:
+
+```text
+[study:lookup] {"ruleId":"lookup_related_not_in_context","field":"relatedTerms","category":"grounding"}
+```
+
+Only the first failed rule, its field name, and its category are logged. No source text, model output, credentials, or request/response bodies are logged. Browser-side source checks retain their reason in the error's `cause` for debugging without logging it or changing the error shown to the learner. These diagnostics cannot recover a previous rejection and do not send or retry requests.
 
 To use two custom languages, create a course and type/select both language names. You may append a language tag to a custom name, e.g. `Dari (fa-AF)`, for browser pronunciation and language tagging. Paste notes or add a `.txt` or text-based `.pdf`. You can save and read the original locally without invoking AI. Generate learning aids later from the reader when ready. The text cap is 18,000 characters per import (10 MB file, 24 PDF pages). Larger accepted texts are processed in batches and successfully validated batches are cached for a retry if a later batch fails. The original extracted text and source labels remain separate. No OCR is included.
+
+## Contextual academic dictionary
+
+1. **Reader:** Select a word or phrase in one original paragraph, then choose **Look up selection**. Or use **Look up term**, type a word from the reading, and select its paragraph. The original reading and every language-support mode stay available.
+2. **Lookup:** Approve the data transfer and select **Look up in context**. The app uses the configured study provider to explain the general or disciplinary sense in English, including uncertainty when the passage does not resolve the meaning. The original excerpt is shown separately from the AI interpretation. Selecting text alone never sends a request.
+3. **Personal glossary:** Save the result, search or filter by course in **Academic Dictionary**, then choose **Open original context** to return to the exact reading. Different occurrences can be saved separately. The glossary is browser-local, belongs to the course, and is included in v2 JSON backups.
+4. **Vocabulary practice:** Review saved terms with flashcards without AI. With consent and sufficient material, **Generate practice with AI** selects multiple-choice exercises from real saved definitions or masks one exact term in an original excerpt. If no reliable exercise is returned, use flashcards. **Need practice** and **Understood** are personal review statuses, not mastery evidence. **Continue to Learning Lab** returns to the existing course workflow.
+
+A lookup sends one excerpt (at most 2,200 UTF-16 code units), the term and its offset, title, subject and language settings; the source reference and segment ID are not forwarded to the provider. Practice sends up to eight eligible saved term/meaning records with short excerpts (up to 900 units each) and temporary IDs. Successful validated results are reused in the tab; saved occurrences can also be reopened after a reload without AI. The server uses its existing rate limit and provider configuration. The new operations have a 30-second provider timeout, capped responses (1,100 tokens for lookup, 650 for exercises) and no automatic retries. The app operator configures the key; learners never need their own AI account or key.
+
+For an entirely offline walkthrough, use **Academic Dictionary → Try prepared example**. Its original teaching content is visibly labeled, never substitutes for live AI, and never writes personal progress. See the [90-second demo guide](docs/glossary-demo.md) for both routes and the data flow.
 
 ## Deploy to Vercel
 
@@ -84,14 +124,16 @@ To use two custom languages, create a course and type/select both language names
 - [`src/material.js`](src/material.js), [`src/live.js`](src/live.js) — browser-side PDF/text import, preserved source references, and structured AI workflows.
 - [`src/demo.js`](src/demo.js), [`src/demo-transition.js`](src/demo-transition.js) — original sample courses; no fabricated user history.
 - [`server/study.js`](server/study.js), [`api/study.js`](api/study.js), [`vite.config.js`](vite.config.js) — shared request handler, Vercel route and local API middleware.
+- [`server/study-contract.js`](server/study-contract.js) — shared prompts, strict schema and study-rule validation used by production and the isolated benchmark.
+- [`scripts/benchmark/`](scripts/benchmark/README.md) — offline replay and opt-in Groq evaluation; it does not change the production provider or model.
 - [`tests/`](tests/) — automated mastery, diagnostics, metrics, chunking, demo, backup and mocked AI contract tests.
 
 ## Verification
 
 - `npm test` runs cleanly on Node.js `>=22.12.0` with no extra flags (verified on Node `v26.5.0`) and covers metric separation, `n < 2` insufficiency, `assessedTermIds` vs. contextual `termIds`, legacy data migration, provisional routing (A–D, I), assistance and fading (E–G), transfer evidence and comparable baselines (H), persistence (J), and mocked AI provider contracts (K–L).
 - Browser checks cover the Guided Demo entry flow, the Economics walkthrough, all three transfer modes, an uncertain written response, the French Psychology course, reload persistence, and desktop (`1366px`) / mobile (`375px`) layouts with sample courses working without an API key.
-- The current live adapter is covered by mocked requests and responses. A real provider call requires `AI_API_KEY` and available API quota; live generation has not been verified on Vercel.
+- Both the primary Groq local/hackathon route (`openai/gpt-oss-120b`) and the OpenAI Responses route (`gpt-4.1-mini`) are covered by mocked requests and responses. A real provider call requires `AI_API_KEY` and available API quota; live generation has not been verified locally or on Vercel.
 
 ## Limits and privacy
 
-LocalStorage is subject to browser quotas; keep a backup for important work. Clearing browser data clears the workspace. Files are not stored as binary; only extracted text and learning records are kept. PDF extraction follows the order provided by PDF.js: multi-column layout, tables and math notation may need pasted notes to be readable. Source material is untrusted and may have imperfect AI translations or questions, despite grounding checks. This is not a certified accessibility audit. Speech depends on available device voices. The MVP does not implement OCR, accounts, cross-device sync, the Academic Survival Simulator, cross-language resource discovery, or alternate AI provider adapters. Outline icons are from [Lucide](https://lucide.dev/) under the included [license](src/icons/LICENSE).
+LocalStorage is subject to browser quotas; keep a backup for important work. Clearing browser data clears the workspace. Files are not stored as binary; only extracted text and learning records are kept. PDF extraction follows the order provided by PDF.js: multi-column layout, tables and math notation may need pasted notes to be readable. Source material is untrusted and may have imperfect AI translations or questions, despite grounding checks. This is not a certified accessibility audit. Speech depends on available device voices. The MVP does not implement OCR, accounts, cross-device sync, the Academic Survival Simulator, cross-language resource discovery, or non-Responses AI provider adapters. Outline icons are from [Lucide](https://lucide.dev/) under the included [license](src/icons/LICENSE).

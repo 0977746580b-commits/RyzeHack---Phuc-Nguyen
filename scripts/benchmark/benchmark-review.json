@@ -1,0 +1,106 @@
+{
+  "runStartedAt": "2026-12-14T16:28:08.985Z",
+  "method": "One offline assistant review against the synthetic sources and reference answers. Reviews are not blind, calibrated, or independently replicated; only app-valid primary responses were eligible.",
+  "rows": [
+    {
+      "model": "openai/gpt-oss-20b",
+      "taskId": "econ-en-ja:learn",
+      "sourceFidelity": 100,
+      "academicAccuracy": 96,
+      "targetLanguageQuality": 72,
+      "questionQuality": 48,
+      "teachingUsefulness": 70,
+      "notes": "Preserves the break-even definition and keys total contribution margin equal to fixed costs. Supplies one of four requested items, the source states the answer directly, and the explanation is Japanese rather than preferred English."
+    },
+    {
+      "model": "openai/gpt-oss-120b",
+      "taskId": "econ-en-ja:learn",
+      "sourceFidelity": 96,
+      "academicAccuracy": 88,
+      "targetLanguageQuality": 22,
+      "questionQuality": 44,
+      "teachingUsefulness": 52,
+      "notes": "The keyed condition is right, but the explanation's parenthetical formula is ambiguous. Passage, prompt and choices are English instead of Japanese; their translations are reversed. Only one of four requested items, and the passage gives the answer."
+    },
+    {
+      "model": "openai/gpt-oss-120b",
+      "taskId": "bio-en-es:learn",
+      "sourceFidelity": 96,
+      "academicAccuracy": 97,
+      "targetLanguageQuality": 74,
+      "questionQuality": 55,
+      "teachingUsefulness": 62,
+      "notes": "Definition-to-term item correctly keys enzima with plausible subject distractors. The prompt and choices use the correct languages, but the explanation is Spanish instead of English and the model returns one of four requested items."
+    },
+    {
+      "model": "openai/gpt-oss-20b",
+      "taskId": "econ-en-ja:feedback",
+      "sourceFidelity": 66,
+      "academicAccuracy": 91,
+      "targetLanguageQuality": 0,
+      "questionQuality": 75,
+      "teachingUsefulness": 68,
+      "notes": "Correctly rejects the answer and computes 300 yen and 200 cups, but misstates the student's calculation as price divided by variable cost rather than fixed cost divided by price. Explanation is Japanese, not English."
+    },
+    {
+      "model": "openai/gpt-oss-120b",
+      "taskId": "econ-en-ja:feedback",
+      "sourceFidelity": 100,
+      "academicAccuracy": 100,
+      "targetLanguageQuality": 0,
+      "questionQuality": 100,
+      "teachingUsefulness": 80,
+      "notes": "Accurately identifies the student's 60,000/500 error and works both required steps to 200 cups, but explains them in Japanese instead of English."
+    },
+    {
+      "model": "qwen/qwen3.8-27b",
+      "taskId": "econ-en-ja:feedback",
+      "sourceFidelity": 97,
+      "academicAccuracy": 94,
+      "targetLanguageQuality": 0,
+      "questionQuality": 91,
+      "teachingUsefulness": 73,
+      "notes": "Correctly rejects division by price and gives the missing 300-yen denominator. It does not give the final 200-cup result and replies in Japanese instead of English."
+    },
+    {
+      "model": "openai/gpt-oss-20b",
+      "taskId": "bio-en-es:feedback",
+      "sourceFidelity": 100,
+      "academicAccuracy": 100,
+      "targetLanguageQuality": 0,
+      "questionQuality": 100,
+      "teachingUsefulness": 62,
+      "notes": "Correctly accepts the Spanish answer and identifies both rubric criteria. The explanation is Spanish, not English, and names no concrete next step."
+    },
+    {
+      "model": "openai/gpt-oss-120b",
+      "taskId": "bio-en-es:feedback",
+      "sourceFidelity": 100,
+      "academicAccuracy": 100,
+      "targetLanguageQuality": 100,
+      "questionQuality": 100,
+      "teachingUsefulness": 84,
+      "notes": "Accurately confirms both rubric criteria in English, but does not give the requested specific improvement."
+    },
+    {
+      "model": "openai/gpt-oss-20b",
+      "taskId": "art-ar-fr:feedback",
+      "sourceFidelity": 97,
+      "academicAccuracy": 85,
+      "targetLanguageQuality": 45,
+      "questionQuality": 15,
+      "teachingUsefulness": 29,
+      "notes": "Explains the correct horizon and convergence content in Arabic, but accepts an Arabic answer where French is explicitly required. No next step is given."
+    },
+    {
+      "model": "openai/gpt-oss-120b",
+      "taskId": "art-ar-fr:feedback",
+      "sourceFidelity": 100,
+      "academicAccuracy": 100,
+      "targetLanguageQuality": 100,
+      "questionQuality": 100,
+      "teachingUsefulness": 95,
+      "notes": "Recognizes the answer is academically correct but not in the required French, explains that in Arabic, and gives the specific next step. The verdict is acceptable under this fixture."
+    }
+  ]
+}

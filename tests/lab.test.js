@@ -16,7 +16,7 @@ import {
   setLabStage,
   stageForMode,
 } from '../src/lab-state.js';
-import { gapReason, masteryMap, readinessView, transferConfig, transferSummary } from '../src/path-view.js';
+import { gapReason, learningExcerptSection, masteryMap, readinessView, transferConfig, transferSummary } from '../src/path-view.js';
 import { demoCourses } from '../src/demo.js';
 import { conceptMap } from '../src/mastery.js';
 
@@ -34,6 +34,16 @@ function mockStorage(t) {
   t.after(() => (descriptor ? Object.defineProperty(globalThis, 'localStorage', descriptor) : delete globalThis.localStorage));
   return values;
 }
+
+test('Learn uses exact excerpt provenance when page labels collide, and preserves legacy fallback', () => {
+  const first = { id: 'first', ref: 'Notes · Page 1', paragraphs: [{ original: 'Library example' }] };
+  const second = { id: 'second', ref: first.ref, paragraphs: [{ original: 'Lab example' }] };
+  const course = { sections: [first, second] };
+  const row = { sourceRefs: [first.ref] };
+  assert.equal(learningExcerptSection(course, { ...row, sourceExcerpt: { sectionId: 'second' } }), second);
+  assert.equal(learningExcerptSection(course, { ...row, sourceExcerpt: { sectionId: 'missing' } }), undefined);
+  assert.equal(learningExcerptSection(course, row), first);
+});
 
 test('view normalization and mode-to-stage mapping route cleanly into the three-stage Learning Lab', () => {
   assert.deepEqual(LAB_STAGES, ['diagnose', 'learn', 'transfer']);
@@ -151,8 +161,8 @@ test('Transfer config, Transfer summary, and Progress views render focused Learn
   ], []);
   assert.match(summary.summaryHtml, /Independent correct/);
   assert.match(summary.summaryHtml, /Assisted responses/);
-  assert.match(summary.summaryHtml, /Remaining language barriers/);
-  assert.match(summary.summaryHtml, /Remaining conceptual barriers/);
+  assert.match(summary.summaryHtml, /Language track across rounds/);
+  assert.match(summary.summaryHtml, /Concept track across rounds/);
   assert.match(summary.summaryHtml, /Recommended next action/);
   assert.match(summary.evidenceHtml, /transfer-evidence/);
 
@@ -162,4 +172,16 @@ test('Transfer config, Transfer summary, and Progress views render focused Learn
   assert.match(readyHtml, /Academic Readiness/);
   assert.match(readyHtml, /<details class="details-inline"><summary>Course accuracy/);
   assert.ok(gapReason(row).length > 0);
+});
+
+test('Transfer distinguishes an uncertain or missed round from cumulative mastery',()=>{
+  const course=demoCourses()[0];
+  const row=conceptMap(course,[])[0];
+  const demonstrated={...row,gap:'Independent',language:{status:'Demonstrated',correct:6,total:6},knowledge:{status:'Demonstrated',correct:4,total:4}};
+  const uncertain=transferSummary(course,demonstrated,[{correct:null,first:true,assistance:0,transferMode:'application'}],[]);
+  assert.match(uncertain.summaryHtml,/no gradable, independent first responses/);
+  assert.doesNotMatch(uncertain.summaryHtml,/transfer are demonstrated/);
+  const missed=transferSummary(course,demonstrated,[{correct:false,first:true,assistance:0,transferMode:'application'}],[]);
+  assert.match(missed.summaryHtml,/Review the missed transfer items/);
+  assert.match(gapReason({...row,gap:'Knowledge Gap',literacy:{status:'Developing'}}),/Practice applying the concept in your preferred language/);
 });

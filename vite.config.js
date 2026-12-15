@@ -1,9 +1,10 @@
 import { defineConfig, loadEnv } from 'vite';
 import { createStudyHandler } from './server/study.js';
+import { groqDevWarning } from './server/groq-dev-diagnostics.js';
 
-export default defineConfig(({mode}) => {
-  const handle = createStudyHandler({...loadEnv(mode,process.cwd(),''),...process.env});
-  const middleware = async (req,res,next) => {
+export function localStudyPlugin(env,mode,send){
+  const handle = createStudyHandler(env,send);
+  const middleware = handle => async (req,res,next) => {
     if ((req.url||'').split('?')[0]!=='/api/study') return next();
     try {
       const method=req.method||'GET';
@@ -20,5 +21,24 @@ export default defineConfig(({mode}) => {
       res.writeHead(response.status,Object.fromEntries(response.headers)).end(await response.text());
     } catch {res.writeHead(500,{'content-type':'application/json'}).end('{"error":"Local study server error."}');}
   };
-  return {plugins:[{name:'local-study-api',configureServer(server){server.middlewares.use(middleware);},configurePreviewServer(server){server.middlewares.use(middleware);}}]};
-});
+  return {
+    name:'local-study-api',
+    configureServer(server){
+      const diagnostics={};
+      if(mode==='development'&&env.AI_GROQ_DEV_DIAGNOSTICS==='1'){
+        diagnostics.onGroqHttpError=(...details)=>server.config.logger.warn(groqDevWarning(...details));
+      }
+      if(mode==='development'&&env.AI_LOOKUP_DEV_DIAGNOSTICS==='1'){
+        diagnostics.onLookupRejection=({ruleId,field,category})=>
+          server.config.logger.warn(`[study:lookup] ${JSON.stringify({ruleId,field,category})}`);
+      }
+      const devHandle=Object.keys(diagnostics).length?createStudyHandler(env,send,diagnostics):handle;
+      server.middlewares.use(middleware(devHandle));
+    },
+    configurePreviewServer(server){server.middlewares.use(middleware(handle));},
+  };
+}
+
+export default defineConfig(({mode}) => ({
+  plugins:[localStudyPlugin({...loadEnv(mode,process.cwd(),''),...process.env},mode)],
+}));

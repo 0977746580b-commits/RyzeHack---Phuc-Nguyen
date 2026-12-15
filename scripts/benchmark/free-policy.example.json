@@ -1,0 +1,8 @@
+{
+  "requestsPerMinute": 8,
+  "requestsPerDay": 80,
+  "tokensPerMinute": 8000,
+  "tokensPerDay": 160000,
+  "outputTokensPerMinute": 8000,
+  "reservedPromptTokens": 2100
+}
