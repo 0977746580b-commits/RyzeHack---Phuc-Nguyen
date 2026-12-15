@@ -13,6 +13,7 @@ const analysis = z.strictObject({translations:z.array(z.strictObject({title:text
 const bank = z.strictObject({questions:z.array(question)});
 const feedback = z.strictObject({assessment:z.enum(['correct','incorrect','uncertain']),explanation:text});
 const bounded = n => z.string().trim().min(1).max(n);
+// Tolerate optional stale accessCode from older cached bundles; ignored and stripped by server/study.js.
 const base = {consent:z.literal(true),accessCode:z.string().max(200).optional(),subject:bounded(120),preferred:bounded(100),target:bounded(100)};
 const source = z.array(z.strictObject({ref:bounded(250),original:z.string().max(5500)})).min(1).max(30).refine(p=>p.reduce((n,v)=>n+v.original.length,0)<=5500);
 export const reqSchema = z.discriminatedUnion('operation',[

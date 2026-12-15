@@ -24,7 +24,7 @@ function courseFixture(){
   return {course,material};
 }
 
-test('lookup requires valid consent and the exact occurrence, minimizes provider data, and echoes only local source metadata',async()=>{
+test('lookup requires valid consent and the exact occurrence, allows public requests without accessCode, minimizes provider data, and echoes only local source metadata',async()=>{
   let calls=0;
   const handler=createStudyHandler({...env,AI_ACCESS_CODE:'fixture-access'},async (_url,opts)=>{
     calls++;
@@ -33,13 +33,15 @@ test('lookup requires valid consent and the exact occurrence, minimizes provider
     assert.equal(body.model,env.AI_STUDY_MODEL);assert.equal(body.store,false);assert.equal(body.max_output_tokens,1100);
     assert.equal(body.text.format.strict,true);assert.match(body.instructions,/untrusted data/);
     assert.deepEqual(sent,{...base,operation:'lookup',term:input.term,context,termOffset:original.termOffset,sourceTitle:'Bakery notes'});
+    assert.equal(Object.hasOwn(sent,'accessCode'),false);
     return envelope(output);
   });
   assert.equal((await handler(post({...input,consent:false}))).status,400);
   assert.equal((await handler(post({...input,termOffset:0}))).status,400);
-  assert.equal((await handler(post({...input,accessCode:'fixture-access'},{'sec-fetch-site':'cross-site'}))).status,403);
-  assert.equal((await handler(post(input))).status,403);assert.equal(calls,0);
-  const response=await handler(post({...input,accessCode:'fixture-access'}));
+  assert.equal((await handler(post(input,{'sec-fetch-site':'cross-site'}))).status,403);
+  assert.equal((await handler(post(input,{origin:'https://evil.example'}))).status,403);
+  assert.equal(calls,0);
+  const response=await handler(post(input));
   assert.equal(response.status,200);assert.equal(response.headers.get('cache-control'),'no-store');assert.equal(calls,1);
   assert.deepEqual(await response.json(),modelResult(input));
 });
@@ -158,16 +160,18 @@ test('configured Groq Responses mode preserves the data contract for lookup and 
       assert.equal(store,false);assert.equal(strict,true);
       assert.equal(body.max_output_tokens,cap);
       assert.deepEqual(body,{...shared,model:'openai/gpt-oss-120b',text:{format}});
-      assert.doesNotMatch(opts.body,/private-access-code/);
+      assert.doesNotMatch(opts.body,/private-access-code|stale-browser-code/);
       return Response.json({status:'completed',error:null,incomplete_details:null,output:[
         {type:'reasoning',summary:[]},
         {type:'message',role:'assistant',content:[{type:'output_text',text:JSON.stringify(reply),annotations:[]}]}
       ]});
     });
-    assert.equal((await groqHandler(post(request))).status,403);
-    const resp=await groqHandler(post({...request,accessCode:'private-access-code'}));
-    assert.equal(resp.status,200);assert.equal(resp.headers.get('cache-control'),'no-store');
-    assert.deepEqual(await resp.json(),expected);assert.equal(calls,1);
+    const publicResp=await groqHandler(post(request));
+    assert.equal(publicResp.status,200);assert.equal(publicResp.headers.get('cache-control'),'no-store');
+    assert.deepEqual(await publicResp.json(),expected);
+    const staleResp=await groqHandler(post({...request,accessCode:'stale-browser-code'}));
+    assert.equal(staleResp.status,200);assert.deepEqual(await staleResp.json(),expected);
+    assert.equal(calls,2);
   }
 });
 

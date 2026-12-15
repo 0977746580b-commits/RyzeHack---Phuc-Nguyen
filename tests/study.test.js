@@ -34,14 +34,23 @@ function fake(output,result='completed',capture=()=>{}){return async (url,reques
   return Response.json({status:result==='max_output_tokens'?'incomplete':'completed',incomplete_details:result==='max_output_tokens'?{reason:result}:null,output:[{type:'message',content}]});
 };}
 
-test('requests require consent and optional access code before calling a provider',async()=>{
+test('requests require consent and same-origin, tolerate optional stale accessCode, and never require an access code',async()=>{
   const handler=createStudyHandler({...env,AI_ACCESS_CODE:'sample'},()=>assert.fail('Provider must not be called'));
   assert.equal((await handler(post({...input,consent:false}))).status,400);
-  assert.equal((await handler(post(input))).status,403);
-  assert.equal((await handler(post({...input,accessCode:'sample'},{'sec-fetch-site':'cross-site'}))).status,403);
-  assert.equal((await handler(post({...input,source:[{ref:'Page 1',original:'x'.repeat(5501)}],accessCode:'sample'}))).status,400);
+  assert.equal((await handler(post(input,{'sec-fetch-site':'cross-site'}))).status,403);
+  assert.equal((await handler(post(input,{origin:'https://evil.example'}))).status,403);
+  assert.equal((await handler(post({...input,source:[{ref:'Page 1',original:'x'.repeat(5501)}]}))).status,400);
+
+  let calls=0;
+  const publicHandler=createStudyHandler({...env,AI_ACCESS_CODE:'sample'},fake(valid,'completed',(body)=>{
+    calls++;
+    assert.equal(Object.hasOwn(JSON.parse(body.input),'accessCode'),false);
+  }));
+  const publicRes=await publicHandler(post(input));
+  assert.equal(publicRes.status,200);
+  assert.equal(calls,1);
 });
-test('AI adapter requests strict JSON and validates grounded output',async()=>{
+test('AI adapter requests strict JSON, tolerates stale accessCode without forwarding it, and validates grounded output',async()=>{
   let sent;
   const handler=createStudyHandler({...env,AI_ACCESS_CODE:'sample'},fake(valid,'completed',(body,url,request)=>{
     sent=body;
@@ -49,7 +58,7 @@ test('AI adapter requests strict JSON and validates grounded output',async()=>{
     assert.equal(request.headers.authorization,'Bearer test-key');
     assert.equal(request.redirect,'error');
   }));
-  const response=await handler(post({...input,accessCode:'sample'}));
+  const response=await handler(post({...input,accessCode:'stale-client-code'}));
   assert.equal(response.status,200);
   assert.deepEqual(await response.json(),valid);
   assert.equal(sent.model,'gpt-4.1-mini');
@@ -61,6 +70,7 @@ test('AI adapter requests strict JSON and validates grounded output',async()=>{
   assert.match(sent.instructions,/untrusted data/);
   assert.equal(JSON.parse(sent.input).source[0].original,input.source[0].original);
   assert.equal(Object.hasOwn(JSON.parse(sent.input),'accessCode'),false);
+  assert.doesNotMatch(JSON.stringify(sent),/stale-client-code/);
 });
 
 test('Groq forwards the same nested analysis schema with its candidate model and rejects failures without OpenAI fallback',async()=>{
@@ -218,4 +228,22 @@ test('feedback uses its passage and never labels clearly wrong-script answers co
   assert.equal(validateStudyOutput(JSON.stringify(validFeedback),custom).ok,true);
   const oversized=await createStudyHandler(env,()=>assert.fail('Provider must not be called'))(post({...scope,passage:'X'.repeat(2201)}));
   assert.equal(oversized.status,400);
+});
+
+test('per-instance rate limiting normalizes client IP headers and client sources contain no access-code or secret leakage',async()=>{
+  const handler=createStudyHandler(env,fake(valid));
+  for(let i=0;i<10;i++){
+    const res=await handler(post(input,{'x-forwarded-for':'203.0.113.7, 10.0.0.1'}));
+    assert.equal(res.status,200);
+  }
+  const blocked=await handler(post(input,{'x-forwarded-for':'203.0.113.7'}));
+  assert.equal(blocked.status,429);
+  const separateIp=await handler(post(input,{'x-forwarded-for':'203.0.113.8'}));
+  assert.equal(separateIp.status,200);
+
+  const {readFileSync}=await import('node:fs');
+  for(const rel of ['../src/app.js','../src/live.js']){
+    const code=readFileSync(new URL(rel,import.meta.url),'utf8');
+    assert.doesNotMatch(code,/AI_API_KEY|AI_ACCESS_CODE|acadelingo-live-code|Live AI access/);
+  }
 });

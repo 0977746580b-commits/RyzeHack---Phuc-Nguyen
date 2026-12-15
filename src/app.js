@@ -612,7 +612,8 @@ function progress(){
   <details class="surface block details-section"><summary>Recent sessions (${groupSessions(attempts).length})</summary>${recent(attempts)}</details>`;
 }
 
-function settings(){const mastery={...THRESHOLDS,...state.profile.mastery};return `${heading('Settings','Your learning data stays in this browser unless you export it or approve an AI request.')}<div class="settings-grid"><section class="surface">${label('Learner preferences')}<form data-form="preferences" class="form-stack"><label>Preferred name <small>(optional)</small><input name="name" value="${e(state.profile.name)}" maxlength="60"></label><div class="form-row">${state.profile.intervals.map((v,i)=>`<label>${['Early review','Developing','Independent'][i]} (days)<input type="number" name="interval${i}" min="1" max="365" value="${v}" required></label>`).join('')}</div><details class="mastery-settings"><summary>Mastery evidence thresholds</summary><p class="muted">These settings apply to your recorded evidence. Mastery still requires distinct questions across rounds.</p><div class="form-row">${Object.entries({minimum:'Minimum answers',correct:'Correct streak',misses:'Recent misses',sessions:'Distinct rounds'}).map(([k,label])=>`<label>${label}<input type="number" name="mastery-${k}" min="2" max="20" value="${mastery[k]}" required></label>`).join('')}</div></details><button class="btn primary">Save preferences</button><p class="form-error" role="alert"></p></form></section><section class="surface">${label('Live AI access','Only needed if your deployment requires a shared access code. This is not an API key.')}<form data-form="access" class="form-stack"><label>Access code<input name="code" type="password" maxlength="200" autocomplete="off" value="${e(sessionStorage.getItem('acadelingo-live-code')||'')}"></label><button class="btn secondary">Save for this tab</button></form></section><section class="surface">${label('Local learning data')}<p class="muted">Export a backup before changing browsers or clearing site data. An export can contain imported course text.</p><div class="actions">${act('export','Export JSON','secondary','download')}${act('backup','Import backup','secondary','upload')}${act('reset','Reset all data','danger')}</div></section></div>`;}
+const busyTokens=new WeakMap();
+function settings(){const mastery={...THRESHOLDS,...state.profile.mastery};return `${heading('Settings','Your learning data stays in this browser unless you export it or approve an AI request.')}<div class="settings-grid"><section class="surface">${label('Learner preferences')}<form data-form="preferences" class="form-stack"><label>Preferred name <small>(optional)</small><input name="name" value="${e(state.profile.name)}" maxlength="60"></label><div class="form-row">${state.profile.intervals.map((v,i)=>`<label>${['Early review','Developing','Independent'][i]} (days)<input type="number" name="interval${i}" min="1" max="365" value="${v}" required></label>`).join('')}</div><details class="mastery-settings"><summary>Mastery evidence thresholds</summary><p class="muted">These settings apply to your recorded evidence. Mastery still requires distinct questions across rounds.</p><div class="form-row">${Object.entries({minimum:'Minimum answers',correct:'Correct streak',misses:'Recent misses',sessions:'Distinct rounds'}).map(([k,label])=>`<label>${label}<input type="number" name="mastery-${k}" min="2" max="20" value="${mastery[k]}" required></label>`).join('')}</div></details><button class="btn primary">Save preferences</button><p class="form-error" role="alert"></p></form></section><section class="surface">${label('Local learning data')}<p class="muted">Export a backup before changing browsers or clearing site data. An export can contain imported course text.</p><div class="actions">${act('export','Export JSON','secondary','download')}${act('backup','Import backup','secondary','upload')}${act('reset','Reset all data','danger')}</div></section></div>`;}
 function openDialog(title,body){
   dialog.innerHTML=`<div class="dialog-head"><h2 id="dialog-title">${e(title)}</h2><button type="button" class="icon-btn" data-do="close" aria-label="Close dialog">${icon('x')}</button></div>${body}`;
   if(!dialog.open)dialog.showModal();
@@ -638,9 +639,18 @@ function openSamples(){openDialog('Explore sample courses',`<p class="muted">Sta
 function confirm(title,text,action,button,dataId=''){openDialog(title,`<p>${e(text)}</p><div class="actions">${act(action,button,'danger','',`data-id="${e(dataId)}"`)}${act('close','Cancel')}</div>`);}
 function showError(form,err){const out=form.querySelector('.form-error')||form.querySelector('[data-feedback]');if(out)out.textContent=err.message||'Something went wrong.';else notify(err.message);}
 function busy(form,task){
+  const token=Symbol();busyTokens.set(form,token);
+  const errEl=form.querySelector('.form-error');if(errEl)errEl.textContent='';
   const controls=[...form.elements].filter(el=>!el.disabled);const close=dialog.open&&dialog.contains(form)?dialog.querySelector('[data-do="close"]'):null;
   controls.forEach(el=>el.disabled=true);if(close)close.disabled=true;form.setAttribute('aria-busy','true');
-  return Promise.resolve().then(task).catch(err=>showError(form,err)).finally(()=>{controls.forEach(el=>el.disabled=false);if(close)close.disabled=false;form.removeAttribute('aria-busy');});
+  return Promise.resolve().then(task).catch(err=>{
+    if(busyTokens.get(form)!==token)return;
+    const inDialog=dialog.contains(form);
+    if(form.isConnected&&(!inDialog||dialog.open))showError(form,err);
+  }).finally(()=>{
+    if(busyTokens.get(form)!==token)return;
+    controls.forEach(el=>el.disabled=false);if(close)close.disabled=false;form.removeAttribute('aria-busy');working(form,'');
+  });
 }
 const working=(form,message)=>{const el=form.querySelector('[data-working]');if(el)el.textContent=message;};
 async function generateMaterial(c,m,form){
@@ -706,7 +716,6 @@ async function submit(ev){
     persist();dialog.close();go('reader');notify(existing?'Course updated.':'Course created. Add your first reading.');return;
   }
   if(kind==='preferences'){const intervals=[0,1,2].map(i=>Number(data.get(`interval${i}`)));if(intervals.some((x,i)=>i&&x<intervals[i-1]))return notify('Review intervals must increase or stay the same.');const mastery=Object.fromEntries(Object.keys(THRESHOLDS).map(key=>[key,Number(data.get(`mastery-${key}`))]));if(!validThresholds(mastery))return showError(form,new Error('The correct streak and misses must meet the minimum answer count. Distinct rounds cannot exceed either threshold.'));state.profile={name:field(data,'name'),intervals,mastery};persist();notify('Preferences saved.');return;}
-  if(kind==='access'){const val=field(data,'code');if(val)sessionStorage.setItem('acadelingo-live-code',val);else sessionStorage.removeItem('acadelingo-live-code');notify('Access code updated for this tab.');return;}
   if(kind==='term'){
     const course=state.courses.find(c=>c.id===(form.dataset.course||data.get('course')));if(!course)return;
     const values=Object.fromEntries(['original','translation','definition','example','ref'].map(k=>[k,field(data,k)]));
@@ -718,7 +727,9 @@ async function submit(ev){
   if(kind==='backup')return busy(form,async()=>{
     const file=data.get('file');if(!file?.size||file.size>5*1024*1024)throw new Error('Choose a JSON backup no larger than 5 MB.');
     let imported;try{imported=JSON.parse(await file.text());}catch{throw new Error('Choose a valid JSON backup.');}
-    const next=validateBackup(imported);next.courses=next.courses.map(upgradeDemo);for(const course of next.courses)for(const m of course.materials)delete m.analysisCache;save(next);state=next;resetGlossaryUI();lab=resetLabState();level=0;section=0;revealed=new Set();countedSections=new Set();selectedTerm=null;dialog.close();go('overview');notify('Learning backup restored.');
+    const next=validateBackup(imported);next.courses=next.courses.map(upgradeDemo);for(const course of next.courses)for(const m of course.materials)delete m.analysisCache;
+    if(!dialog.open||!form.isConnected)return;
+    save(next);state=next;resetGlossaryUI();lab=resetLabState();level=0;section=0;revealed=new Set();countedSections=new Set();selectedTerm=null;dialog.close();go('overview');notify('Learning backup restored.');
   });
   if(!c)return;
   if(kind==='material')return busy(form,async()=>{
@@ -726,11 +737,13 @@ async function submit(ev){
     if(data.has('generate')&&!data.has('consent'))throw new Error('Approve transmission or uncheck generation to keep the source local.');
     working(form,'Extracting source text…');
     const pages=await extractMaterial(data.get('file'),field(data,'notes'));
+    if(!dialog.open||!form.isConnected||active()!==c)return;
     const m={id:id(),title:field(data,'title'),pages,processed:false};c.materials.push(m);c.sections.push(...rawSections(m));persist();
-    if(data.has('generate'))try{await generateMaterial(c,m,form);}catch(err){dialog.close();openReader(c.id);notify(`Source saved. ${err.message}`);return;}
+    if(data.has('generate'))try{await generateMaterial(c,m,form);}catch(err){if(dialog.open&&form.isConnected&&active()===c){dialog.close();openReader(c.id);notify(`Source saved. ${err.message}`);}return;}
+    if(!dialog.open||!form.isConnected||active()!==c)return;
     dialog.close();openReader(c.id);notify(data.has('generate')?'Learning aids generated.':'Source saved locally.');
   });
-  if(kind==='analyze')return busy(form,async()=>{const m=c.materials.find(m=>m.id===form.dataset.id);if(!data.has('consent')||!m)return;await generateMaterial(c,m,form);section=0;dialog.close();openReader(c.id);notify('Translations, terms and questions are ready.');});
+  if(kind==='analyze')return busy(form,async()=>{const m=c.materials.find(m=>m.id===form.dataset.id);if(!data.has('consent')||!m)return;await generateMaterial(c,m,form);if(!dialog.open||!form.isConnected||active()!==c)return;section=0;dialog.close();openReader(c.id);notify('Translations, terms and questions are ready.');});
   if(kind==='generate')return busy(form,async()=>{
     if(!data.has('consent'))return;
     working(form,'Generating new questions…');
@@ -749,7 +762,9 @@ async function submit(ev){
     const cl=courseLab(c);
     const result=await study(c,{operation:'questions',source,terms,concepts,mode:requested,avoid,...(requested==='transfer'?{transferMode:form.dataset.task,writing:cl.transferWritten}:{})});
     const fresh=freshGeneratedQuestions(result.questions,c.questions,byCourse(c),requested);
-    c.questions.push(...fresh.map(q=>({...normalizeQuestion(q),id:id(),sourceExcerpt})));persist();dialog.close();
+    c.questions.push(...fresh.map(q=>({...normalizeQuestion(q),id:id(),sourceExcerpt})));persist();
+    if(!dialog.open||!form.isConnected||active()!==c)return;
+    dialog.close();
     if(row){
       if(requested==='transfer')startTransfer(c,row);
       else if(requested==='diagnostic')startDiagnostic(c,row);
@@ -761,6 +776,7 @@ async function submit(ev){
     const q=currentQ(),run=currentRun();if(!q||!run||q.manual||!data.has('consent'))return;
     const out=form.querySelector('[data-feedback]');out.textContent='Checking your explanation…';
     const result=await study(c,feedbackPayload(c,q,field(data,'answer')));
+    if(!form.isConnected||q!==currentQ()||run!==currentRun())return;
     run.feedback=`${result.assessment}: ${result.explanation}`;saveLabState(lab);out.textContent=run.feedback;
   });
 }
@@ -875,7 +891,7 @@ function click(ev){
   if(action==='export'){const url=URL.createObjectURL(new Blob([JSON.stringify(state,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='acadelingo-backup.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1500);notify('Backup exported.');return;}
   if(action==='backup'){openDialog('Import learning data','<form data-form="backup" class="form-stack"><p>Importing a compatible backup replaces the learning data in this browser. Export a copy first if you want to keep it.</p><label>Backup file<input type="file" accept=".json,application/json" name="file" required></label><label class="check"><input type="checkbox" required> Replace existing local data</label><button class="btn primary">Import and replace</button><p class="form-error" role="alert"></p></form>');return;}
   if(action==='reset'){confirm('Reset all local data?','This permanently clears the workspace in this browser. Export a backup first if you want to keep it.','reset-confirm','Reset local data');return;}
-  if(action==='reset-confirm'){state=blank();resetGlossaryUI();lab=resetLabState();section=0;level=0;guidedDemo=false;demoOpenedBridge=false;demoOpenedFading=false;revealed=new Set();selectedTerm=null;countedSections=new Set();dict={query:'',course:'',subject:'',language:'',status:'',due:false};progressCourse='';sessionStorage.removeItem('acadelingo-live-code');persist();dialog.close();go('overview');notify('Local data reset.');return;}
+  if(action==='reset-confirm'){state=blank();resetGlossaryUI();lab=resetLabState();section=0;level=0;guidedDemo=false;demoOpenedBridge=false;demoOpenedFading=false;revealed=new Set();selectedTerm=null;countedSections=new Set();dict={query:'',course:'',subject:'',language:'',status:'',due:false};progressCourse='';persist();dialog.close();go('overview');notify('Local data reset.');return;}
   if(nav[action]){go(action);}
 }
 function change(ev){

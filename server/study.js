@@ -1,4 +1,3 @@
-import { timingSafeEqual } from 'node:crypto';
 import { formats, reqSchema, studyInstructions, validateStudyOutput } from './study-contract.js';
 import { withLookupSource } from './glossary-contract.js';
 
@@ -18,7 +17,14 @@ function studyProvider(env){
 const stopped=cause=>cause?.name==='TimeoutError'||cause?.name==='AbortError';
 
 function error(status,message,code) { return new Response(JSON.stringify({error:message,...(code?{code}:{})}),{status,headers:{'content-type':'application/json','cache-control':'no-store'}}); }
-function equal(a,b){const x=Buffer.from(a),y=Buffer.from(b);return x.length===y.length&&timingSafeEqual(x,y);}
+function sameOrigin(request){
+  const origin=request.headers.get('origin');
+  if(!origin)return true;
+  let originUrl;
+  try{originUrl=new URL(origin);}catch{return false;}
+  const host=request.headers.get('x-forwarded-host')||request.headers.get('host');
+  return host?originUrl.host===host:originUrl.origin===new URL(request.url).origin;
+}
 const lookupRequestFields=new Set(['operation','consent','accessCode','subject','preferred','target','term','context','termOffset','segmentId','sourceTitle','sourceRef']);
 const lookupOutputFields=new Set(['equivalent','meaning','explanation','sense','relatedTerms']);
 const safeField=(fields,field,fallback)=>fields.has(field)?field:fallback;
@@ -27,11 +33,11 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
     try {onLookupRejection(diagnostic);}
     catch { /* Diagnostics must not affect the client response. */ }
   };
-  // Best-effort per-instance limit. A public deployment should use an access code or platform limits.
+  // Best-effort per-instance limit. A public deployment should also configure platform rate limits and provider spend caps.
   const windows = new Map();
   return async request => {
     if (request.method!=='POST') return error(405,'Use POST for study requests.');
-    if (request.headers.get('sec-fetch-site')==='cross-site') return error(403,'Open AcadeLingo directly before using AI.');
+    if (request.headers.get('sec-fetch-site')==='cross-site' || !sameOrigin(request)) return error(403,'Open AcadeLingo directly before using AI.');
     if (!request.headers.get('content-type')?.startsWith('application/json')) return error(415,'Send JSON study data.');
     if (Number(request.headers.get('content-length'))>65536) return error(413,'This request is too large.');
     let raw;
@@ -49,13 +55,14 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
       }
       return error(400,'Check the material, course languages, and consent before using AI.');
     }
-    const {accessCode,...input}=parsed.data;
-    if(env.AI_ACCESS_CODE && !equal(env.AI_ACCESS_CODE,accessCode??'')) return error(403,'Enter the live AI access code in Settings.');
+    // Ignore any optional stale accessCode from cached bundles; public requests authorize via consent, origin, and rate limits.
+    const {accessCode:_ignoredAccessCode,...input}=parsed.data;
     const apiKey=env.AI_API_KEY?.trim();
     if(!apiKey) return error(503,'Live AI needs a developer API key on the server. A free chat account does not include API access. You can still try a sample course.');
     const providerConfig=studyProvider(env);
     if(providerConfig.error)return error(503,providerConfig.error,'provider_configuration');
-    const now=Date.now(), ip=(request.headers.get('x-vercel-forwarded-for')||'local').split(',')[0];
+    const now=Date.now(), forwarded=request.headers.get('x-vercel-forwarded-for')||request.headers.get('x-forwarded-for')||request.headers.get('x-real-ip')||'local';
+    const ip=forwarded.split(',')[0].trim()||'local';
     for(const [key,window] of windows) if(window.until<=now) windows.delete(key);
     const window=windows.get(ip)||{n:0,until:now+60000};
     if(window.n>=10 || windows.size>=500 && !windows.has(ip)) return error(429,'Too many study requests. Wait a minute, then try again.');

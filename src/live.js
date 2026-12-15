@@ -4,11 +4,19 @@ import { id } from './store.js';
 import { PARAGRAPH_BREAK } from '../shared/glossary-text.js';
 
 export async function study(c, payload) {
-  const accessCode = globalThis.sessionStorage?.getItem('acadelingo-live-code') || undefined;
-  const response=await fetch('/api/study',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subject:c.subject,preferred:c.preferred,target:c.target,consent:true,accessCode,...payload})});
-  const result=await response.json().catch(()=>null);
-  if(!response.ok||!result) throw new Error(result?.error||'The study server did not return a result. Check your connection.');
-  return result;
+  const timeoutMs=['lookup','vocabulary'].includes(payload?.operation)?40000:110000;
+  const controller=typeof AbortController==='function'?new AbortController():null;
+  const timer=controller?setTimeout(()=>controller.abort(),timeoutMs):null;
+  try{
+    const response=await fetch('/api/study',{method:'POST',headers:{'Content-Type':'application/json'},...(controller?{signal:controller.signal}:{}),body:JSON.stringify({subject:c.subject,preferred:c.preferred,target:c.target,consent:true,...payload})});
+    const result=await response.json().catch(err=>{if(err?.name==='AbortError')throw err;return null;});
+    if(!response.ok||!result) throw new Error(result?.error||'The study server did not return a result. Check your connection.');
+    return result;
+  }catch(err){
+    if(err?.name==='AbortError')throw new Error('The AI request timed out. Try again.');
+    if(err instanceof TypeError)throw new Error('Could not reach the study server. Check your connection and try again.');
+    throw err;
+  }finally{if(timer!==null)clearTimeout(timer);}
 }
 export function sourceChunks(material) {
   return chunkPages(material.pages.flatMap(p=>p.text.split(PARAGRAPH_BREAK).filter(t=>t.trim()).map(original=>({ref:`${material.title} · ${p.ref}`,text:original}))));

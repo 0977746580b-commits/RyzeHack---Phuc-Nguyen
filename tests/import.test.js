@@ -21,13 +21,13 @@ test('material workflow keeps originals and reuses a validated batch after a rec
   const c={subject:'Literature',preferred:'English',target:'Japanese',terms:[]};
   const read=[];
   const descriptor=Object.getOwnPropertyDescriptor(globalThis,'sessionStorage');
-  Object.defineProperty(globalThis,'sessionStorage',{configurable:true,value:{getItem:k=>k==='acadelingo-live-code'?'secret-code':null}});
+  Object.defineProperty(globalThis,'sessionStorage',{configurable:true,value:{getItem:()=>assert.fail('sessionStorage must not be read for AI requests')}});
   t.after(()=>descriptor?Object.defineProperty(globalThis,'sessionStorage',descriptor):delete globalThis.sessionStorage);
   t.mock.method(globalThis,'fetch',async (_,req)=>{
     const input=JSON.parse(req.body);
     read.push(input.source[0].original[0]);
     assert.equal(input.consent,true);
-    assert.equal(input.accessCode,'secret-code');
+    assert.equal(Object.hasOwn(input,'accessCode'),false);
     if(read.length===2)return Response.json({error:'Temporary failure'},{status:502});
     return Response.json(batch(input.source));
   });
@@ -101,16 +101,47 @@ test('freshness rejects the whole diagnostic or transfer bank after any collisio
   assert.deepEqual(freshGeneratedQuestions([duplicate,newItem],[stored],[],'review'),[newItem]);
 });
 
-test('study requests succeed when global sessionStorage is absent',async t=>{
+test('study requests use AbortController timeouts, never send accessCode, and surface clear timeout/network/server errors',async t=>{
   const descriptor=Object.getOwnPropertyDescriptor(globalThis,'sessionStorage');
   delete globalThis.sessionStorage;
   t.after(()=>descriptor?Object.defineProperty(globalThis,'sessionStorage',descriptor):delete globalThis.sessionStorage);
   const {study}=await import('../src/live.js');
+
+  const timeouts=[];
+  const origSetTimeout=globalThis.setTimeout;
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>{timeouts.push(ms);return origSetTimeout(fn,ms,...args);});
+
   t.mock.method(globalThis,'fetch',async (_,req)=>{
     const input=JSON.parse(req.body);
-    assert.equal(input.accessCode,undefined);
+    assert.equal(Object.hasOwn(input,'accessCode'),false);
+    assert.ok(req.signal instanceof AbortSignal);
     return Response.json({assessment:'correct',explanation:'Good.'});
   });
   const res=await study({subject:'Econ',preferred:'English',target:'Japanese'},{operation:'feedback'});
   assert.equal(res.assessment,'correct');
+  assert.equal(timeouts.at(-1),110000);
+
+  t.mock.method(globalThis,'fetch',async (_,req)=>{
+    assert.ok(req.signal instanceof AbortSignal);
+    throw new DOMException('Aborted','AbortError');
+  });
+  await assert.rejects(
+    study({subject:'Econ',preferred:'English',target:'Japanese'},{operation:'lookup'}),
+    /timed out/i
+  );
+  assert.equal(timeouts.at(-1),40000);
+
+  t.mock.method(globalThis,'fetch',async()=>{throw new TypeError('Failed to fetch');});
+  await assert.rejects(
+    study({subject:'Econ',preferred:'English',target:'Japanese'},{operation:'vocabulary'}),
+    /Could not reach the study server/
+  );
+  assert.equal(timeouts.at(-1),40000);
+
+  t.mock.method(globalThis,'fetch',async()=>Response.json({error:'Live AI is not configured on this server yet.'},{status:503}));
+  await assert.rejects(
+    study({subject:'Econ',preferred:'English',target:'Japanese'},{operation:'analyze'}),
+    /not configured on this server/
+  );
+  assert.equal(timeouts.at(-1),110000);
 });
