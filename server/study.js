@@ -28,9 +28,14 @@ function sameOrigin(request){
 const lookupRequestFields=new Set(['operation','consent','accessCode','subject','preferred','target','term','context','termOffset','segmentId','sourceTitle','sourceRef']);
 const lookupOutputFields=new Set(['equivalent','meaning','explanation','sense','relatedTerms']);
 const safeField=(fields,field,fallback)=>fields.has(field)?field:fallback;
-export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGroqHttpError,onLookupRejection}={}) {
+export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGroqHttpError,onLookupRejection,onStudyFailure}={}) {
   const reportLookupRejection=diagnostic=>{
     try {onLookupRejection(diagnostic);}
+    catch { /* Diagnostics must not affect the client response. */ }
+  };
+  const reportStudyFailure=diagnostic=>{
+    if(!onStudyFailure)return;
+    try {onStudyFailure(diagnostic);}
     catch { /* Diagnostics must not affect the client response. */ }
   };
   // Best-effort per-instance limit. A public deployment should also configure platform rate limits and provider spend caps.
@@ -90,6 +95,18 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
           catch { /* Diagnostics must not affect the client response. */ }
         }
       }
+      if(!response.ok){
+        reportStudyFailure({
+          operation:input.operation,
+          failureStage:'provider_http',
+          provider:providerConfig.groq?'groq':'openai',
+          model:providerConfig.model,
+          providerHttpStatus:response.status,
+          headers:response.headers,
+          errorCode:provider?.error?.code,
+          errorType:provider?.error?.type,
+        });
+      }
       if(response.status===429 && provider?.error?.code==='insufficient_quota') return error(503,'Live AI API quota is unavailable. Check API billing or try a sample course.','provider_quota');
       if(response.status===429) return error(429,'The AI provider is busy. Wait a moment and retry.','provider_rate_limit');
       if([401,403,404].includes(response.status)) return error(503,'Live AI credentials or model access are unavailable. Check the server configuration or try a sample course.','provider_access');
@@ -101,6 +118,17 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
       const content=parts.filter(b=>b?.type==='output_text'&&typeof b.text==='string').map(b=>b.text).join('');
       const output=validateStudyOutput(content,input);
       if(!output.ok){
+        reportStudyFailure({
+          operation:input.operation,
+          failureStage:output.kind==='json'?'output_json':output.kind==='schema'?'output_schema':'output_validation',
+          outputKind:output.kind,
+          validationCode:output.code,
+          validationPath:output.path,
+          provider:providerConfig.groq?'groq':'openai',
+          model:providerConfig.model,
+          providerHttpStatus:response.status,
+          headers:response.headers,
+        });
         if(onLookupRejection&&input.operation==='lookup'){
           const diagnostic=output.diagnostic??(output.kind==='schema'
             ?{ruleId:'lookup_output_schema',field:safeField(lookupOutputFields,output.path.split('.')[0],'response'),category:'output_schema'}
