@@ -8,6 +8,50 @@ const evidenceLabel=m=>`${m.correct}/${m.total} unassisted correct across ${m.se
 const track=m=>`<strong>${m.status}</strong><small>${evidenceLabel(m)}</small>`;
 const scope = row => `data-id="${e(row.id)}"`;
 
+export const hasMissingStages=m=>Boolean(m?.missingStages?.diagnostic||m?.missingStages?.practice);
+export function missingStageList(m){
+  const missing=[];
+  if(m?.missingStages?.diagnostic)missing.push('diagnostic');
+  if(m?.missingStages?.practice)missing.push('practice');
+  return missing;
+}
+export function materialStatusLabel(c,m){
+  if(c.sample)return 'Original sample';
+  if(!m.processed)return 'Original only';
+  const missing=missingStageList(m);
+  const dropped=m.analysisNote?.droppedTerms||0;
+  if(m.analysisStatus==='partial'||missing.length){
+    const details=[];
+    if(missing.length)details.push(`${missing.join(' and ')} unavailable`);
+    if(dropped)details.push(`${dropped} unverified ${dropped===1?'term':'terms'} omitted`);
+    return details.length?`Partial AI learning aids (${details.join('; ')})`:'Partial AI learning aids';
+  }
+  return m.glossaryEmpty?'AI learning aids generated (no glossary terms extracted)':'AI learning aids generated';
+}
+export function materialReadyNotice(m){
+  const missing=missingStageList(m);
+  if(missing.length){
+    const readyParts=['translations','concepts'];
+    if(!m.glossaryEmpty)readyParts.push('terms');
+    if(!m.missingStages?.diagnostic)readyParts.push('diagnostic questions');
+    if(!m.missingStages?.practice)readyParts.push('practice questions');
+    const omitted=m.analysisNote?.droppedTerms?' Unverified glossary terms were omitted.':'';
+    return `Partial learning aids are ready (${readyParts.join(', ')} saved). ${missing.length===2?'Diagnostic and practice assessments are':missing[0]==='diagnostic'?'Diagnostic assessment is':'Practice generation is'} unavailable after output validation failed.${omitted}`;
+  }
+  if(m.analysisStatus==='partial'){
+    return m.glossaryEmpty
+      ?'Partial learning aids are ready: translations, concepts, and questions were saved; unverified glossary terms were omitted.'
+      :'Partial learning aids are ready: translations, concepts, valid terms, and questions were saved; unverified glossary terms were omitted.';
+  }
+  return m.glossaryEmpty
+    ?'Translations, concepts, and questions are ready (no glossary terms were extracted from this excerpt).'
+    :'Translations, terms and questions are ready.';
+}
+export function missingStageMaterial(c,row,stage){
+  if(!c||c.sample)return null;
+  return (c.materials||[]).find(m=>m?.missingStages?.[stage]&&(!row?.materialId||m.id===row.materialId))||null;
+}
+
 export function learningExcerptSection(course,row){
   if(row.sourceExcerpt)return course.sections.find(s=>s.id===row.sourceExcerpt.sectionId);
   return course.sections.find(s=>row.sourceRefs.includes(s.ref)||s.paragraphs.some(p=>row.sourceRefs.includes(p.ref)))??course.sections[0];

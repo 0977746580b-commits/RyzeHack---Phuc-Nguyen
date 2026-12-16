@@ -493,3 +493,45 @@ test('429 insufficient_quota and provider refusal content blocks log sanitized d
   assertNoSecrets(refusalLogs[0]);
   assertNoSecrets(JSON.stringify(refusalBody));
 });
+
+test('502 validation and schema failures expose only allowlisted x-study-validation-code header without leaking content', async () => {
+  const mutated = structuredClone(validAnalyze);
+  mutated.terms[0].original = `hallucinated ${GENERATED_LEAK}`;
+  const validationRes = await createStudyHandler(groqEnv, okUpstream(mutated))(makePost());
+  assert.equal(validationRes.status, 502);
+  assert.equal(validationRes.headers.get('x-study-validation-code'), 'ungrounded_term');
+  assertNoSecrets(JSON.stringify(Object.fromEntries(validationRes.headers)));
+
+  const badSchema = structuredClone(validAnalyze);
+  badSchema.terms[0].original = 12345;
+  const schemaRes = await createStudyHandler(groqEnv, okUpstream(badSchema))(makePost());
+  assert.equal(schemaRes.status, 502);
+  assert.equal(schemaRes.headers.get('x-study-validation-code'), 'invalid_type');
+
+  const jsonRes = await createStudyHandler(groqEnv, okUpstream(`{broken ${GENERATED_LEAK}`))(makePost());
+  assert.equal(jsonRes.status, 502);
+  assert.equal(jsonRes.headers.get('x-study-validation-code'), 'invalid_json');
+});
+
+test('502 provider_http failures expose allowlisted x-study-provider-error without blaming server configuration for provider errors', async () => {
+  const cases = [
+    [400, { code: 'json_validate_failed', type: 'invalid_request_error', message: GENERATED_LEAK, failed_generation: GENERATED_LEAK }, 'json_validate_failed', /invalidly structured output/i, /server configuration/i],
+    [413, { code: 'request_too_large', type: 'invalid_request_error', message: GENERATED_LEAK }, 'request_too_large', /size limit/i, /server configuration/i],
+    [422, { code: 'context_length_exceeded', type: 'invalid_request_error', message: GENERATED_LEAK }, 'context_length_exceeded', /size limit/i, /server configuration/i],
+    [402, { code: 'insufficient_quota', type: 'insufficient_quota', message: GENERATED_LEAK }, 'insufficient_quota', /quota|billing/i, /server configuration/i],
+    [503, { code: 'service_unavailable', type: 'server_error', message: GENERATED_LEAK }, 'service_unavailable', /temporary error/i, /server configuration/i],
+    [400, { code: 'model_not_found', type: 'invalid_request_error', message: GENERATED_LEAK }, 'model_not_found', /server configuration/i, null],
+    [400, { code: `secret_${KEY}`, type: `secret_${SOURCE}`, message: GENERATED_LEAK }, null, /could not complete/i, /server configuration/i],
+  ];
+  for (const [status, error, expectedHeader, expectedMsg, forbiddenMsg] of cases) {
+    const res = await createStudyHandler(groqEnv, async () => Response.json({ error }, { status }))(makePost());
+    assert.equal(res.status, 502);
+    assert.equal(res.headers.get('x-study-provider-error'), expectedHeader);
+    const body = await res.json();
+    assert.equal(body.code, 'provider_http');
+    assert.match(body.error, expectedMsg);
+    if (forbiddenMsg) assert.doesNotMatch(body.error, forbiddenMsg);
+    assertNoSecrets(JSON.stringify(body));
+    assertNoSecrets(JSON.stringify(Object.fromEntries(res.headers)));
+  }
+});

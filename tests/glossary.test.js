@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createStudyHandler} from '../server/study.js';
-import {studyInstructions} from '../server/study-contract.js';
+import {buildLookupOccurrenceAnchor,studyInstructions} from '../server/study-contract.js';
 import {addGlossaryEntry,checkedLookup,checkedPractice,glossaryConceptIds,lookupContext,memoizedStudy,practiceInputs,resolveGlossarySource,reviewGlossary,savedLookup,searchGlossary} from '../src/glossary.js';
 import {exampleExercises,glossaryExample} from '../src/glossary-demo.js';
 import {blank,validateBackup} from '../src/store.js';
@@ -32,7 +32,7 @@ test('lookup requires valid consent and the exact occurrence, allows public requ
     const body=JSON.parse(opts.body),sent=JSON.parse(body.input);
     assert.equal(body.model,env.AI_STUDY_MODEL);assert.equal(body.store,false);assert.equal(body.max_output_tokens,1100);
     assert.equal(body.text.format.strict,true);assert.match(body.instructions,/untrusted data/);
-    assert.deepEqual(sent,{...base,operation:'lookup',term:input.term,context,termOffset:original.termOffset,sourceTitle:'Bakery notes'});
+    assert.deepEqual(sent,{...base,operation:'lookup',term:input.term,context,termOffset:original.termOffset,sourceTitle:'Bakery notes',selectedOccurrence:buildLookupOccurrenceAnchor(input)});
     assert.equal(Object.hasOwn(sent,'accessCode'),false);
     return envelope(output);
   });
@@ -166,7 +166,8 @@ test('configured Groq Responses mode preserves the data contract for lookup and 
       const body=JSON.parse(opts.body),{store,...shared}=openAIBody,{strict,...format}=shared.text.format;
       assert.equal(store,false);assert.equal(strict,true);
       assert.equal(body.max_output_tokens,cap);
-      assert.deepEqual(body,{...shared,model:'openai/gpt-oss-120b',text:{format}});
+      const expectedReasoning=request.operation==='lookup'?{reasoning:{effort:'low'}}:{};
+      assert.deepEqual(body,{...shared,model:'openai/gpt-oss-120b',...expectedReasoning,text:{format}});
       assert.doesNotMatch(opts.body,/private-access-code|stale-browser-code/);
       return Response.json({status:'completed',error:null,incomplete_details:null,output:[
         {type:'reasoning',summary:[]},

@@ -7,7 +7,7 @@ import {study,analyzeMaterial,applyMaterialAnalysis,rawSections,questionContext,
 import {demoCourses} from './demo.js';
 import {upgradeDemo} from './demo-transition.js';
 import {adaptiveTerm,conceptMap,diagnosticItems,evidenceSnapshot,freshQuestions,gradeWritten,itemKey,prioritized,TYPES,TRANSFER_MODES,THRESHOLDS,validThresholds} from './mastery.js';
-import {gapReason,learningExcerptSection,masteryMap,readinessView,transferConfig,transferSummary} from './path-view.js';
+import {gapReason,hasMissingStages,learningExcerptSection,masteryMap,materialReadyNotice,materialStatusLabel,missingStageMaterial,readinessView,transferConfig,transferSummary} from './path-view.js';
 import {LAB_STAGES,activeLabRun,beginLabRun,clearCourseLab,clearLabRun,ensureCourseLab,loadLabState,normalizeView,resetLabState,saveLabState,setLabStage} from './lab-state.js';
 import {addGlossaryEntry,checkedLookup,checkedPractice,glossaryConceptIds,lookupContext,lookupKey,memoizedStudy,practiceInputs,readerSelection,resolveGlossarySource,reviewGlossary,savedLookup} from './glossary.js';
 import {glossaryEntries,glossaryPanel,lookupForm,lookupResult} from './glossary-view.js';
@@ -383,7 +383,7 @@ function reader(){
   ${s.paragraphs.map((p,i)=>`<div class="paragraph ${level===1?'bilingual':''}"><div>${p.ref&&p.ref!==s.ref?`<small class="muted" dir="auto">${e(p.ref)}</small>`:''}<p class="source-text" data-reader-source="${i}" tabindex="-1" ${lang(c.target)}>${renderParagraph(p,c,level,termLevels)}</p><div class="lookup-local">${act('lookup-open','Look up selection','secondary','languages',`hidden data-lookup-index="${i}"`)}</div></div>${level===1?`<div class="translated"><p ${lang(c.preferred)}>${e(p.translation||'Translation is not available for this material yet.')}</p>${p.uncertainty?`<small>Translation note: ${e(p.uncertainty)}</small>`:''}</div>`:''}</div>`).join('')}
   <div class="reading-end">${section>0?act('section','Previous section','secondary','',`data-index="${section-1}"`):''}${section<c.sections.length-1?act('section','Next section','secondary','arrow-right',`data-index="${section+1}"`):act('lab-stage','Practice in Learning Lab','primary','arrow-right','data-stage="learn"')}</div></article>
   <aside class="reader-side surface"><details ${panelOpen()}><summary>Terminology</summary>${term?`<div class="term-focus"><h3 ${lang(c.target)}>${e(term.original)}</h3><p ${lang(c.preferred)}>${e(term.translation)} · ${e(term.definition)}</p>${status(term)}</div>`:''}${level===4?'<p class="muted">Switch support modes to see terminology.</p>':relevant.length?`<ul class="glossary-list">${relevant.filter(t=>level!==0||termLevels.get(t.id)<4).map(t=>`<li><button data-do="reader-term" data-id="${e(t.id)}" ${lang(c.target)}>${e(t.original)}</button>${status(t)}</li>`).join('')||'<li>All supported terms in this section are independent.</li>'}</ul>`:'<p class="muted">No saved terms in this section.</p>'}</details><p class="muted">${c.terms.filter(t=>termLevels.get(t.id)===4).length} of ${c.terms.length} terms independent</p></aside></div>`}
-  ${c.materials.length?`<details class="surface block material-list"><summary>Source material ${c.materials.length===1?'(1 item)':`(${c.materials.length} items)`}</summary>${c.materials.map(m=>`<div class="material-row"><div><strong dir="auto">${e(m.title)}</strong><small>${m.pages.length} text ${m.pages.length===1?'entry':'entries'} · ${c.sample?'Original sample':m.processed?'AI learning aids generated':'Original only'}</small></div>${!c.sample&&!m.processed?act('analyze','Generate learning aids','secondary','languages',`data-id="${e(m.id)}"`):''}</div>`).join('')}${c.objectives?.length?`<h3>Learning objectives</h3><ul>${c.objectives.map(o=>`<li ${lang(c.preferred)}>${e(o)}</li>`).join('')}</ul>`:''}</details>`:''}`;
+  ${c.materials.length?`<details class="surface block material-list" ${c.materials.some(hasMissingStages)?'open':''}><summary>Source material ${c.materials.length===1?'(1 item)':`(${c.materials.length} items)`}</summary>${c.materials.map(m=>`<div class="material-row"><div><strong dir="auto">${e(m.title)}</strong><small>${m.pages.length} text ${m.pages.length===1?'entry':'entries'} · ${materialStatusLabel(c,m)}</small></div>${!c.sample&&(!m.processed||hasMissingStages(m))?act('analyze',hasMissingStages(m)?'Retry missing stages':'Generate learning aids','secondary','languages',`data-id="${e(m.id)}"`):''}</div>`).join('')}${c.objectives?.length?`<h3>Learning objectives</h3><ul>${c.objectives.map(o=>`<li ${lang(c.preferred)}>${e(o)}</li>`).join('')}</ul>`:''}</details>`:''}`;
 }
 function bankFor(c,wanted,termId){
   let pool=c.questions.filter(q=>q.mode===wanted);
@@ -470,12 +470,17 @@ function labStepper(c,cl){
 
 function diagnoseSetupView(c,row,rows){
   if(!row)return empty('file-text','Generate course concepts first','Open your course material to generate concepts, terms, and diagnostic items.',act('read','Open course','primary','book-open',`data-id="${e(c.id)}"`));
+  const hasDiagItems=diagnosticItems(c,byCourse(c),row.id).length>0;
+  const diagMissingMat=hasDiagItems?null:missingStageMaterial(c,row,'diagnostic');
   return `<section class="surface lab-intro">
     <p class="card-meta">Stage 1 · Diagnose · ${e(c.name)} (${e(c.preferred)} → ${e(c.target)})</p>
     <h2 ${lang(c.preferred)}>${e(row.preferredTitle)}</h2>
     ${rows.length>1?`<div class="lab-controls"><label>Concept<select data-change="lab-concept">${rows.map(item=>`<option ${lang(c.preferred)} value="${e(item.id)}" ${item.id===row.id?'selected':''}>${e(item.preferredTitle)}</option>`).join('')}</select></label></div>`:''}
-    <p>Checks conceptual understanding in <bdi>${e(c.preferred)}</bdi> separately from <bdi>${e(c.target)}</bdi> terminology, reading, and application.</p>
-    <div class="actions">${act('diagnose-concept','Start diagnostic','primary','arrow-right',pathScope(row))}</div>
+    ${diagMissingMat
+      ?`<p class="muted" role="status"><strong>Diagnostic assessment unavailable.</strong> Generated diagnostic items did not pass validation, so no unverified questions or mastery scores were added. Your translations, concepts, and terms are ready.</p>
+        <div class="actions">${act('lab-stage','Continue to Learn','primary','arrow-right','data-stage="learn"')}${act('analyze','Retry missing stages','secondary','languages',`data-id="${e(diagMissingMat.id)}"`)}</div>`
+      :`<p>Checks conceptual understanding in <bdi>${e(c.preferred)}</bdi> separately from <bdi>${e(c.target)}</bdi> terminology, reading, and application.</p>
+        <div class="actions">${act('diagnose-concept','Start diagnostic','primary','arrow-right',pathScope(row))}</div>`}
   </section>`;
 }
 
@@ -490,6 +495,8 @@ function learnStageView(c,row,rows,cl){
   const excerptParagraphs=matchSection?matchSection.paragraphs.slice(0,2):[];
   const fadedCount=linkedTerms.filter(t=>termLevels.get(t.id)===4).length;
   const practiceName=MODES[cl.practiceMode]||'Targeted review';
+  const hasPracticeItems=c.questions.some(q=>q.conceptId===row.id&&!['diagnostic','transfer'].includes(q.mode));
+  const practiceMissingMat=hasPracticeItems?null:missingStageMaterial(c,row,'practice');
   return `<section class="surface lab-intro learn-stage">
     <div class="section-head"><div><p class="card-meta">Stage 2 · Learn · Recommended route</p><h2>${e(row.route.name)}</h2></div><span class="tag gap">${e(row.gap)}</span></div>
     ${rows.length>1?`<div class="lab-controls"><label>Concept<select data-change="lab-concept">${rows.map(item=>`<option ${lang(c.preferred)} value="${e(item.id)}" ${item.id===row.id?'selected':''}>${e(item.preferredTitle)}</option>`).join('')}</select></label></div>`:''}
@@ -515,7 +522,8 @@ function learnStageView(c,row,rows,cl){
         <label>Practice mode<select data-change="practice-mode">${Object.entries(MODES).map(([k,v])=>`<option value="${k}" ${k===cl.practiceMode?'selected':''}>${e(v)}</option>`).join('')}</select></label>
       </div>
     </details>
-    <div class="actions">${act('learn-practice','Start targeted practice','primary','arrow-right',pathScope(row))}${row.gap==='Independent'?act('lab-stage','Continue to Transfer','secondary','arrow-right','data-stage="transfer"'):''}</div>
+    ${practiceMissingMat?`<p class="muted" role="status"><strong>Practice questions unavailable.</strong> Generated practice items did not pass validation; core reading, translations, concepts, and glossary vocabulary remain available.</p>`:''}
+    <div class="actions">${practiceMissingMat?`${act('analyze','Retry missing stages','secondary','languages',`data-id="${e(practiceMissingMat.id)}"`)}${act('open-glossary','Review glossary vocabulary','primary','book-open',`data-id="${e(c.id)}"`)}`:`${act('learn-practice','Start targeted practice','primary','arrow-right',pathScope(row))}${row.gap==='Independent'?act('lab-stage','Continue to Transfer','secondary','arrow-right','data-stage="transfer"'):''}`}</div>
   </section>`;
 }
 
@@ -655,7 +663,7 @@ function busy(form,task){
 const working=(form,message)=>{const el=form.querySelector('[data-working]');if(el)el.textContent=message;};
 const stageLabels={core:'analyzing excerpt',diagnostic:'generating diagnostic questions',practice:'generating practice questions',review:'generating practice questions',pace:'waiting for rate-limit window'};
 async function generateMaterial(c,m,form){
-  if(m.processed)throw new Error('This material already has generated learning aids.');
+  if(m.processed&&!hasMissingStages(m))throw new Error('This material already has generated learning aids.');
   try{
     const result=await analyzeMaterial(c,m,(i,n,stage)=>working(form,`Generating learning aids: part ${i} of ${n}${stageLabels[stage]?` (${stageLabels[stage]})`:''}…`));
     applyMaterialAnalysis(c,m,result);
@@ -737,9 +745,9 @@ async function submit(ev){
     const m={id:id(),title:field(data,'title'),pages,processed:false};c.materials.push(m);c.sections.push(...rawSections(m));persist();
     if(data.has('generate'))try{await generateMaterial(c,m,form);}catch(err){if(dialog.open&&form.isConnected&&active()===c){dialog.close();openReader(c.id);notify(`Source saved. ${err.message}`);}return;}
     if(!dialog.open||!form.isConnected||active()!==c)return;
-    dialog.close();openReader(c.id);notify(data.has('generate')?'Learning aids generated.':'Source saved locally.');
+    dialog.close();openReader(c.id);notify(data.has('generate')?materialReadyNotice(m):'Source saved locally.');
   });
-  if(kind==='analyze')return busy(form,async()=>{const m=c.materials.find(m=>m.id===form.dataset.id);if(!data.has('consent')||!m)return;await generateMaterial(c,m,form);if(!dialog.open||!form.isConnected||active()!==c)return;section=0;dialog.close();openReader(c.id);notify('Translations, terms and questions are ready.');});
+  if(kind==='analyze')return busy(form,async()=>{const m=c.materials.find(m=>m.id===form.dataset.id);if(!data.has('consent')||!m)return;await generateMaterial(c,m,form);if(!dialog.open||!form.isConnected||active()!==c)return;section=0;dialog.close();openReader(c.id);notify(materialReadyNotice(m));});
   if(kind==='generate')return busy(form,async()=>{
     if(!data.has('consent'))return;
     working(form,'Generating new questions…');
@@ -817,7 +825,21 @@ function click(ev){
     if(dialog.open)dialog.close();openReader(key,el.dataset.section);return;
   }
   if(action==='import-material'){importForm();return;}
-  if(action==='analyze'&&c){aiDialog('Generate learning aids','analyze',c,`data-id="${e(key)}"`,'Source text is sent in small sections. Original text remains saved separately.','Generate learning aids');return;}
+  if(action==='analyze'&&c){
+    const m=c.materials.find(x=>x.id===key);
+    const retry=hasMissingStages(m);
+    aiDialog(
+      retry?'Generate missing stages':'Generate learning aids',
+      'analyze',
+      c,
+      `data-id="${e(key)}"`,
+      retry
+        ?'Only missing assessment stages will be requested; completed translations, concepts, and questions stay saved.'
+        :'Source text is sent in small sections. Original text remains saved separately.',
+      retry?'Retry missing stages':'Generate learning aids',
+    );
+    return;
+  }
   if(action==='generate'&&c){generateDialog(c,el.dataset.mode);return;}
   if(action==='lab-stage'){
     const stage=el.dataset.stage||'diagnose';

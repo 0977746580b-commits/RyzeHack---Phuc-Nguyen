@@ -10,9 +10,11 @@ import {
   questionContext,
   rawSections,
   sourceChunks,
+  study,
   usableQuestionBatch,
 } from '../src/live.js';
-import { conceptEvidence, itemKey } from '../src/mastery.js';
+import { checkedLookup, lookupContext } from '../src/glossary.js';
+import { conceptEvidence, itemKey, readiness } from '../src/mastery.js';
 import { learningExcerptSection } from '../src/path-view.js';
 import { blank, validateBackup } from '../src/store.js';
 import {
@@ -1295,4 +1297,443 @@ test('Regression L (legacy migration + exact 1,531-char Chinese Economics fixtur
   const restored = validateBackup(brokenBackup);
   assert.equal(restored.courses[0].questions.find(q => q.id === 'q-old-3').sourceExcerpt.sectionId, m1Sections[1].id);
   assert.equal(restored.courses[0].concepts.find(x => x.id === 'con-old-1').sourceExcerpt.sectionId, m1Sections[0].id);
+});
+
+test('study client maps provider_http json_validate_failed and non-JSON 502 responses without blaming server config or connection', async t => {
+  const c = { subject: 'Physics', preferred: 'English', target: 'Vietnamese' };
+  const payload = {
+    operation: 'lookup',
+    term: 'va chạm',
+    context: 'Trong cơ học, va chạm đàn hồi bảo toàn động lượng.',
+    termOffset: 13,
+    segmentId: 'phys-1:0',
+    sourceTitle: 'Cơ học',
+    sourceRef: 'Cơ học · Page 1',
+  };
+
+  t.mock.method(globalThis, 'fetch', async () => Response.json(
+    {
+      error: 'The AI provider returned invalidly structured output for this request. Try again.',
+      code: 'provider_http',
+    },
+    {
+      status: 502,
+      headers: {
+        'x-study-provider-error': 'json_validate_failed',
+        'x-study-pace-ms': '2000',
+      },
+    },
+  ));
+
+  await assert.rejects(
+    study(c, payload),
+    err => {
+      assert.equal(err.code, 'provider_http');
+      assert.equal(err.providerErrorCode, 'json_validate_failed');
+      assert.equal(err.status, 502);
+      assert.match(err.message, /invalidly structured output/i);
+      assert.doesNotMatch(err.message, /server configuration/i);
+      return true;
+    },
+  );
+
+  t.mock.method(globalThis, 'fetch', async () => new Response('<html>Bad Gateway</html>', { status: 502 }));
+  await assert.rejects(
+    study(c, payload),
+    err => {
+      assert.equal(err.status, 502);
+      assert.match(err.message, /AI service could not complete this request/i);
+      assert.doesNotMatch(err.message, /Check your connection/i);
+      return true;
+    },
+  );
+});
+
+test('cross-operation client guard: analyzeMaterial pacing and stage cache never interfere with contextual lookup', async t => {
+  const original = 'Trong cơ học, va chạm đàn hồi bảo toàn cả động lượng và động năng của hệ hai vật.';
+  const material = { id: 'm-phys', title: 'Cơ học', pages: [{ ref: 'Page 1', text: original }] };
+  const course = {
+    id: 'c-phys',
+    title: 'Physics',
+    subject: 'Physics',
+    preferred: 'English',
+    target: 'Vietnamese',
+    materials: [material],
+    sections: rawSections(material),
+    concepts: [],
+    terms: [],
+    questions: [],
+    objectives: [],
+  };
+  const sectionRef = course.sections[0].paragraphs[0].ref;
+  const termObj = {
+    id: 't1',
+    original: 'va chạm',
+    translation: 'collision',
+    definition: 'Interaction exchanging momentum.',
+    example: 'Trong cơ học, va chạm đàn hồi bảo toàn động lượng.',
+    ref: sectionRef,
+  };
+  const conceptObj = {
+    id: 'c1',
+    title: 'Elastic collision',
+    preferredTitle: 'Elastic collision',
+    targetTitle: 'Va chạm đàn hồi',
+    definition: 'Collision conserving momentum and kinetic energy.',
+    sourceRefs: [sectionRef],
+    termIds: ['t1'],
+    prerequisiteIds: [],
+  };
+  const diagQ = (evidenceType, i) => ({
+    mode: 'diagnostic',
+    conceptId: 'c1',
+    termIds: ['t1'],
+    assessedTermIds: evidenceType === 'preferred-concept' ? [] : ['t1'],
+    ref: sectionRef,
+    difficulty: 'Introductory',
+    prompt: evidenceType === 'preferred-concept' ? `Preferred prompt ${i}?` : `Câu hỏi ${i}?`,
+    translatedPrompt: evidenceType === 'preferred-concept' ? `Preferred prompt ${i}?` : `Question ${i}?`,
+    passage: '',
+    translatedPassage: '',
+    options: evidenceType === 'preferred-concept' ? ['Option A', 'Option B', 'Option C'] : ['Phương án A', 'Phương án B', 'Phương án C'],
+    translatedOptions: ['Option A', 'Option B', 'Option C'],
+    correctIndex: 0,
+    explanation: 'Option A follows conservation laws.',
+    evidenceType,
+    transferMode: null,
+    rubric: null,
+  });
+  const practiceQ = (mode, evidenceType) => ({
+    ...diagQ(evidenceType ?? 'target-application', mode),
+    mode,
+    evidenceType,
+    assessedTermIds: ['t1'],
+    passage: mode === 'reading' ? original : '',
+    translatedPassage: mode === 'reading' ? 'In mechanics, elastic collision conserves momentum and kinetic energy.' : '',
+  });
+  const sentOperations = [];
+
+  t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    const req = JSON.parse(opts.body);
+    sentOperations.push(req);
+    const paceHeaders = {
+      'x-study-pace-ms': '1',
+      'x-study-rate-state': 'rt=6000;lt=8000;rst=500;rr=8;lr=100;rsr=500',
+    };
+    if (req.operation === 'analyze_core') {
+      return Response.json({
+        translations: [{ title: 'Mechanics', translation: 'In mechanics, an elastic collision conserves both momentum and kinetic energy.', uncertainty: '' }],
+        objectives: ['Understand elastic collisions.'],
+        concepts: [conceptObj],
+        terms: [termObj],
+      }, { headers: paceHeaders });
+    }
+    if (req.operation === 'questions' && req.mode === 'diagnostic') {
+      return Response.json({ questions: DIAG_STAGES.map((stage, i) => diagQ(stage, i)) }, { headers: paceHeaders });
+    }
+    if (req.operation === 'analyze_practice') {
+      return Response.json({
+        questions: [
+          practiceQ('terminology', 'target-terminology'),
+          practiceQ('reading', 'target-comprehension'),
+          practiceQ('instructions', 'target-comprehension'),
+          practiceQ('independent', 'target-application'),
+          practiceQ('review', null),
+        ],
+      }, { headers: paceHeaders });
+    }
+    assert.equal(req.operation, 'lookup');
+    assert.equal(Object.hasOwn(req, 'mode'), false);
+    assert.equal(Object.hasOwn(req, 'concepts'), false);
+    assert.equal(Object.hasOwn(req, 'avoid'), false);
+    assert.equal(req.context.slice(req.termOffset, req.termOffset + req.term.length), 'va chạm');
+    return Response.json({
+      term: 'va chạm',
+      originalLanguage: 'Vietnamese',
+      originalContext: req.context,
+      equivalent: 'collision',
+      meaning: 'An interaction between bodies in which momentum is exchanged.',
+      explanation: 'In an elastic collision, both total momentum and kinetic energy are conserved.',
+      sense: 'academic',
+      relatedTerms: ['động lượng', 'động năng'],
+      segmentId: req.segmentId,
+      sourceRef: req.sourceRef,
+    });
+  });
+
+  const analyzed = await analyzeMaterial(course, material, () => {});
+  applyMaterialAnalysis(course, material, analyzed);
+
+  const lookup = lookupContext(course, course.sections[0], 0, 'va chạm');
+  assert.ok(lookup);
+  const rawLookup = await study(course, lookup.request);
+  const checked = checkedLookup(rawLookup, lookup.request, course.target);
+  assert.equal(checked.equivalent, 'collision');
+  assert.deepEqual(checked.relatedTerms, ['động lượng', 'động năng']);
+  assert.deepEqual(sentOperations.map(r => r.operation), ['analyze_core', 'questions', 'analyze_practice', 'lookup']);
+});
+
+test('analyzeMaterial and applyMaterialAnalysis support sparse 0-term and partial degraded analyze_core outputs end-to-end', async (t) => {
+  const { validateBackup } = await import('../src/store.js');
+
+  const buildQuestions = (source, concepts, terms, modeTag) => {
+    const ref = source[0].ref;
+    const conceptId = concepts[0].id;
+    const termIds = terms.map(x => x.id);
+    const makeItem = (mode, evidenceType, idx) => {
+      const preferred = evidenceType === 'preferred-concept';
+      const assessedTermIds = preferred ? [] : (termIds.length ? [termIds[0]] : []);
+      return {
+        mode,
+        conceptId,
+        termIds,
+        assessedTermIds,
+        ref,
+        difficulty: 'Introductory',
+        prompt: preferred ? `Preferred prompt ${modeTag} ${idx}?` : `Pregunta ${modeTag} ${idx}?`,
+        translatedPrompt: preferred ? `Preferred prompt ${modeTag} ${idx}?` : `English prompt ${modeTag} ${idx}?`,
+        passage: mode === 'reading' ? 'Un pasaje breve de historia.' : '',
+        translatedPassage: mode === 'reading' ? 'A brief history passage.' : '',
+        options: preferred ? ['Opt A', 'Opt B', 'Opt C'] : ['Opción A', 'Opción B', 'Opción C'],
+        translatedOptions: ['Opt A', 'Opt B', 'Opt C'],
+        correctIndex: 0,
+        explanation: 'Supported by the excerpt.',
+        evidenceType,
+        transferMode: null,
+        rubric: null,
+      };
+    };
+    if (modeTag === 'diag') {
+      return {
+        questions: [
+          makeItem('diagnostic', 'preferred-concept', 1),
+          makeItem('diagnostic', 'preferred-concept', 2),
+          makeItem('diagnostic', 'target-terminology', 3),
+          makeItem('diagnostic', 'target-comprehension', 4),
+          makeItem('diagnostic', 'target-application', 5),
+        ],
+      };
+    }
+    return {
+      questions: [
+        makeItem('terminology', 'target-terminology', 1),
+        makeItem('reading', 'target-comprehension', 2),
+        makeItem('instructions', 'target-comprehension', 3),
+        makeItem('independent', 'target-application', 4),
+        makeItem('review', null, 5),
+      ],
+    };
+  };
+
+  // 1. Sparse material (0 terms returned) completes cleanly and passes backup validation
+  const sparseCourse = { id: 'c_sparse', name: 'History', subject: 'History', preferred: 'English', target: 'Spanish', description: 'History reading', objective: 'Read history sources', confidence: 'Developing', sample: false, materials: [], sections: [], concepts: [], terms: [], questions: [], objectives: [] };
+  const sparseMat = { id: 'm_sparse', title: 'Chronicle', pages: [{ ref: 'Chronicle · p. 1', text: 'En la primavera siguiente las delegaciones regresaron sin firmar acuerdos nuevos.' }], processed: false };
+  sparseCourse.materials.push(sparseMat);
+
+  t.mock.method(globalThis, 'fetch', async (_url, req) => {
+    const input = JSON.parse(req.body);
+    if (input.operation === 'analyze_core') {
+      return Response.json({
+        completeness: 'complete',
+        translations: [{ title: 'Return without agreement', translation: 'The following spring the delegations returned without signing new agreements.', uncertainty: '' }],
+        objectives: ['Summarize the outcome of the spring delegations.'],
+        concepts: [{ id: 'c1', title: 'Stalled Diplomacy', preferredTitle: 'Stalled Diplomacy', targetTitle: 'Diplomacia estancada', definition: 'Delegations returned without new agreements.', sourceRefs: [input.source[0].ref], termIds: [], prerequisiteIds: [] }],
+        terms: [],
+      });
+    }
+    if (input.mode === 'diagnostic') return Response.json(buildQuestions(input.source, input.concepts, input.terms, 'diag'));
+    return Response.json(buildQuestions(input.source, input.concepts, input.terms, 'prac'));
+  });
+
+  const sparseResult = await analyzeMaterial(sparseCourse, sparseMat);
+  assert.equal(sparseResult.completeness, 'complete');
+  assert.equal(sparseResult.terms.length, 0);
+  assert.equal(sparseResult.concepts.length, 1);
+  assert.equal(sparseResult.questions.length, 10);
+  applyMaterialAnalysis(sparseCourse, sparseMat, sparseResult);
+  assert.equal(sparseMat.processed, true);
+  assert.equal(sparseMat.analysisStatus, 'complete');
+  assert.equal(sparseMat.glossaryEmpty, true);
+  assert.equal(Object.hasOwn(sparseMat, 'analysisNote'), false);
+
+  // 2. Partial analyze_core result preserves partial metadata across retry cache and updates material status
+  const partialCourse = { id: 'c_partial', name: 'Law', subject: 'Law', preferred: 'English', target: 'Spanish', description: 'Law reading', objective: 'Read legal texts', confidence: 'Developing', sample: false, materials: [], sections: [], concepts: [], terms: [], questions: [], objectives: [] };
+  const partialMat = { id: 'm_partial', title: 'Statute', pages: [{ ref: 'Statute · Art. 1', text: 'La buena fe contractual obliga a las partes durante toda la ejecución.' }], processed: false };
+  partialCourse.materials.push(partialMat);
+
+  let failDiagOnce = true;
+  t.mock.method(globalThis, 'fetch', async (_url, req) => {
+    const input = JSON.parse(req.body);
+    if (input.operation === 'analyze_core') {
+      return Response.json({
+        completeness: 'partial',
+        degradation: { status: 'partial', keptTerms: 1, discardedTerms: 1, reasons: ['ungrounded_term'] },
+        translations: [{ title: 'Contractual good faith', translation: 'Contractual good faith binds the parties throughout performance.', uncertainty: '' }],
+        objectives: ['Apply contractual good faith across performance.'],
+        concepts: [{ id: 'c1', title: 'Good Faith', preferredTitle: 'Good Faith', targetTitle: 'Buena fe contractual', definition: 'Ongoing duty of good faith during performance.', sourceRefs: [input.source[0].ref], termIds: ['t1'], prerequisiteIds: [] }],
+        terms: [{ id: 't1', original: 'buena fe contractual', translation: 'contractual good faith', definition: 'Duty of honest performance.', example: 'La buena fe contractual rige el acuerdo.', ref: input.source[0].ref }],
+      });
+    }
+    if (input.mode === 'diagnostic') {
+      if (failDiagOnce) {
+        failDiagOnce = false;
+        return Response.json({ error: 'Temporary failure' }, { status: 502 });
+      }
+      return Response.json(buildQuestions(input.source, input.concepts, input.terms, 'diag'));
+    }
+    return Response.json(buildQuestions(input.source, input.concepts, input.terms, 'prac'));
+  });
+
+  await assert.rejects(() => analyzeMaterial(partialCourse, partialMat), /Temporary failure/);
+  const resumedResult = await analyzeMaterial(partialCourse, partialMat);
+  assert.equal(resumedResult.completeness, 'partial');
+  assert.deepEqual(resumedResult.analysisMeta, {
+    completeness: 'partial',
+    droppedTerms: 1,
+    keptTerms: 1,
+    reasons: ['ungrounded_term'],
+    emptyGlossaryChunks: 0,
+    totalChunks: 1,
+  });
+  applyMaterialAnalysis(partialCourse, partialMat, resumedResult);
+  assert.equal(partialMat.processed, true);
+  assert.equal(partialMat.analysisStatus, 'partial');
+  assert.equal(partialMat.glossaryEmpty, false);
+  assert.deepEqual(partialMat.analysisNote, { droppedTerms: 1, keptTerms: 1, reasons: ['ungrounded_term'] });
+
+  const backupCheck = validateBackup({
+    version: 2,
+    active: sparseCourse.id,
+    courses: [sparseCourse, partialCourse],
+    attempts: [],
+    profile: { name: 'Learner', intervals: [1, 3, 7] },
+  });
+  assert.equal(backupCheck.courses.length, 2);
+});
+
+test('stage validation failures preserve validated core and resume only missing assessment stages', async t => {
+  const makeCourse = id => ({ id, name: 'History', subject: 'History', preferred: 'English', target: 'Japanese', description: 'History reading', objective: 'Read history sources', confidence: 'Developing', sample: false, terms: [], concepts: [], questions: [], sections: [], objectives: [] });
+  const makeMaterial = id => ({ id, title: 'Notes', pages: [{ ref: `${id} · Page 1`, text: '甲についての短い説明です。' }], processed: false });
+  const validationFailure = code => Response.json({ error: 'The AI returned incomplete study material.', code }, { status: 502, headers: { 'x-study-validation-code': code } });
+
+  const diagnosticCourse = makeCourse('c_stage_diag');
+  const diagnosticMaterial = makeMaterial('m_stage_diag');
+  diagnosticCourse.materials = [diagnosticMaterial];
+  let diagnosticFailure = true;
+  const diagnosticTrace = [];
+  t.mock.method(globalThis, 'fetch', async (_url, req) => {
+    const input = JSON.parse(req.body);
+    diagnosticTrace.push(input.operation);
+    if (input.operation === 'analyze_core') return Response.json(coreBatch(input.source));
+    if (input.mode === 'diagnostic' && diagnosticFailure) {
+      diagnosticFailure = false;
+      return validationFailure('diagnostic_difficulty');
+    }
+    if (input.mode === 'diagnostic') return Response.json(diagnosticBatch(input.source, input.concepts));
+    return Response.json(practiceBatch(input.source));
+  });
+
+  const partialDiagnostic = await analyzeMaterial(diagnosticCourse, diagnosticMaterial);
+  assert.equal(partialDiagnostic.completeness, 'partial');
+  assert.equal(partialDiagnostic.questions.length, 5, 'practice questions remain usable when diagnostic validation fails');
+  assert.deepEqual(partialDiagnostic.analysisMeta.missingStages, { diagnostic: 1, practice: 0, reasons: ['diagnostic_difficulty'] });
+  applyMaterialAnalysis(diagnosticCourse, diagnosticMaterial, partialDiagnostic);
+  assert.equal(diagnosticMaterial.processed, true);
+  assert.equal(diagnosticMaterial.missingStages.diagnostic, true);
+  assert.equal(diagnosticMaterial.missingStages.practice, false);
+  assert.equal(diagnosticCourse.questions.length, 5);
+
+  const resumedDiagnostic = await analyzeMaterial(diagnosticCourse, diagnosticMaterial);
+  applyMaterialAnalysis(diagnosticCourse, diagnosticMaterial, resumedDiagnostic);
+  assert.equal(resumedDiagnostic.completeness, 'complete');
+  assert.equal(diagnosticMaterial.missingStages, undefined);
+  assert.equal(diagnosticCourse.questions.length, 10, 'resume adds diagnostic questions without duplicates');
+  assert.deepEqual(diagnosticTrace, ['analyze_core', 'questions', 'analyze_practice', 'questions']);
+
+  const practiceCourse = makeCourse('c_stage_practice');
+  const practiceMaterial = makeMaterial('m_stage_practice');
+  practiceCourse.materials = [practiceMaterial];
+  let practiceFailure = true;
+  const practiceTrace = [];
+  t.mock.method(globalThis, 'fetch', async (_url, req) => {
+    const input = JSON.parse(req.body);
+    practiceTrace.push(input.operation);
+    if (input.operation === 'analyze_core') return Response.json(coreBatch(input.source));
+    if (input.mode === 'diagnostic') return Response.json(diagnosticBatch(input.source, input.concepts));
+    if (practiceFailure) {
+      practiceFailure = false;
+      return validationFailure('practice_coverage');
+    }
+    return Response.json(practiceBatch(input.source));
+  });
+
+  const partialPractice = await analyzeMaterial(practiceCourse, practiceMaterial);
+  assert.equal(partialPractice.completeness, 'partial');
+  assert.equal(partialPractice.questions.length, 5, 'validated diagnostic questions remain usable when practice fails');
+  assert.deepEqual(partialPractice.analysisMeta.missingStages, { diagnostic: 0, practice: 1, reasons: ['practice_coverage'] });
+  applyMaterialAnalysis(practiceCourse, practiceMaterial, partialPractice);
+  assert.equal(practiceMaterial.missingStages.practice, true);
+  assert.equal(practiceCourse.questions.length, 5);
+
+  const resumedPractice = await analyzeMaterial(practiceCourse, practiceMaterial);
+  applyMaterialAnalysis(practiceCourse, practiceMaterial, resumedPractice);
+  assert.equal(resumedPractice.completeness, 'complete');
+  assert.equal(practiceMaterial.missingStages, undefined);
+  assert.equal(practiceCourse.questions.length, 10, 'resume adds practice questions without duplicating diagnostics');
+  assert.deepEqual(practiceTrace, ['analyze_core', 'questions', 'analyze_practice', 'analyze_practice']);
+
+  // Both diagnostic and practice failing validation still preserves validated core and passes backup validation
+  const coreOnlyCourse = makeCourse('c_stage_core_only');
+  const coreOnlyMaterial = makeMaterial('m_stage_core_only');
+  coreOnlyCourse.materials = [coreOnlyMaterial];
+  t.mock.method(globalThis, 'fetch', async (_url, req) => {
+    const input = JSON.parse(req.body);
+    if (input.operation === 'analyze_core') return Response.json(coreBatch(input.source));
+    return validationFailure('output_validation');
+  });
+  const coreOnlyResult = await analyzeMaterial(coreOnlyCourse, coreOnlyMaterial);
+  applyMaterialAnalysis(coreOnlyCourse, coreOnlyMaterial, coreOnlyResult);
+  assert.equal(coreOnlyMaterial.processed, true);
+  assert.equal(coreOnlyMaterial.analysisStatus, 'partial');
+  assert.equal(coreOnlyMaterial.missingStages.diagnostic, true);
+  assert.equal(coreOnlyMaterial.missingStages.practice, true);
+  assert.equal(coreOnlyCourse.sections.length, 1);
+  assert.equal(coreOnlyCourse.concepts.length, 1);
+  assert.equal(coreOnlyCourse.terms.length, 1);
+  assert.equal(coreOnlyCourse.questions.length, 0);
+  const ev = conceptEvidence(coreOnlyCourse, coreOnlyCourse.concepts[0], []);
+  assert.equal(ev.knowledge.status, 'Not assessed');
+  assert.equal(ev.language.status, 'Not assessed');
+  assert.equal(ev.gap, 'Insufficient Evidence');
+  const ready = readiness([ev]);
+  assert.equal(ready.assessed, 0);
+  assert.equal(ready.insufficient, 1);
+  assert.equal(validateBackup({ version: 2, active: coreOnlyCourse.id, courses: [coreOnlyCourse], attempts: [], profile: { name: 'Learner', intervals: [1, 3, 7] } }).courses.length, 1);
+
+  // Existing learner term record survives partial failure and subsequent stage resume
+  coreOnlyCourse.terms[0].record = { encounters: 1, requests: 0, independent: 1, assisted: 0, incorrect: 0, streak: [true], lastReview: null, nextReview: null, status: 'Developing' };
+  t.mock.method(globalThis, 'fetch', async (_url, req) => {
+    const input = JSON.parse(req.body);
+    if (input.operation === 'questions') return Response.json(diagnosticBatch(input.source, input.concepts));
+    if (input.operation === 'analyze_practice') return Response.json(practiceBatch(input.source));
+    throw new Error(`Unexpected replay of ${input.operation}`);
+  });
+  const resumedCoreOnly = await analyzeMaterial(coreOnlyCourse, coreOnlyMaterial);
+  applyMaterialAnalysis(coreOnlyCourse, coreOnlyMaterial, resumedCoreOnly);
+  assert.equal(coreOnlyCourse.terms.length, 1);
+  assert.equal(coreOnlyCourse.terms[0].record.independent, 1);
+  assert.equal(coreOnlyCourse.terms[0].record.status, 'Developing');
+  assert.equal(coreOnlyCourse.questions.length, 10);
+
+  // Quota, auth, rate-limit, timeout, token-limit, and non-validation 502 errors still reject instead of degrading
+  for (const [status, code] of [[503, 'provider_quota'], [503, 'provider_access'], [429, 'provider_rate_limit'], [504, 'provider_timeout'], [422, 'token_limit_exceeded'], [502, 'provider_http']]) {
+    const errCourse = makeCourse(`c_err_${code}`);
+    const errMat = makeMaterial(`m_err_${code}`);
+    t.mock.method(globalThis, 'fetch', async (_url, req) => {
+      const input = JSON.parse(req.body);
+      if (input.operation === 'analyze_core') return Response.json(coreBatch(input.source));
+      return Response.json({ error: `Fail ${code}`, code }, { status, headers: { 'x-study-pace-ms': '0' } });
+    });
+    await assert.rejects(() => analyzeMaterial(errCourse, errMat), err => err.code === code && err.status === status);
+  }
 });

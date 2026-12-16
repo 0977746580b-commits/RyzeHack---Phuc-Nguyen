@@ -372,9 +372,18 @@ test('operation and mode schemas use only strict-safe JSON Schema keywords and e
   assert.deepEqual(validateStudyOutput(JSON.stringify(missingPrompt),input),{ok:false,kind:'validation',code:'missing_question_text',path:'questions.9'});
 
   const coreOnly={translations:valid.translations,objectives:valid.objectives,concepts:valid.concepts,terms:valid.terms};
-  assert.equal(validateStudyOutput(JSON.stringify(coreOnly),{...input,operation:'analyze_core'}).ok,true);
+  const cleanCore=validateStudyOutput(JSON.stringify(coreOnly),{...input,operation:'analyze_core'});
+  assert.equal(cleanCore.ok,true);
+  assert.equal(cleanCore.completeness,'complete');
   const badCore=structuredClone(coreOnly);badCore.terms[0].original='存在しない用語';
-  assert.equal(validateStudyOutput(JSON.stringify(badCore),{...input,operation:'analyze_core'}).code,'ungrounded_term');
+  const degradedCore=validateStudyOutput(JSON.stringify(badCore),{...input,operation:'analyze_core'});
+  assert.equal(degradedCore.ok,true);
+  assert.equal(degradedCore.completeness,'partial');
+  assert.deepEqual(degradedCore.degradation,{status:'partial',keptTerms:0,discardedTerms:1,reasons:['ungrounded_term']});
+  assert.deepEqual(degradedCore.data.terms,[]);
+  assert.deepEqual(degradedCore.data.concepts[0].termIds,[]);
+  assert.equal(degradedCore.data.translations[0].translation,coreOnly.translations[0].translation);
+  assert.deepEqual(degradedCore.data.objectives,coreOnly.objectives);
 });
 
 test('Groq applies low reasoning effort and realistic per-operation caps and forwards safe pacing hints on low remaining tokens',async()=>{
@@ -808,4 +817,591 @@ test('Regression L (server): analyze_practice worst-case CJK avoid payloads fail
   assert.equal(upstreamCalls,1,'impossible CJK avoid payloads must not trigger upstream API calls');
   assert.equal(logs.length,2);
   assert.ok(logs.every(l=>l.failureStage==='token_limit_exceeded'));
+});
+
+test('validation normalizes harmless Vietnamese NFD/line-wrap/casing/bookkeeping diffs while still rejecting ungrounded output',()=>{
+  const nfdLineWrap='Tăng trưởng\nkinh tế bền vững đòi hỏi cân bằng.';
+  const vnReq={
+    operation:'analyze_core',
+    subject:'Economics',
+    preferred:'English',
+    target:'Vietnamese',
+    consent:true,
+    source:[
+      {ref:'Notes · Page 1',original:nfdLineWrap},
+      {ref:'Notes · Page 2',original:'Lạm phát kéo dài làm giảm sức mua.'},
+    ],
+  };
+  const vnCore={
+    translations:[
+      {title:'Sustainable growth',translation:'Sustainable economic growth requires balance.',uncertainty:''},
+      {title:'Inflation impact',translation:'Prolonged inflation reduces purchasing power.',uncertainty:''},
+    ],
+    objectives:['Explain sustainable growth and inflation.'],
+    concepts:[{
+      id:'c1',
+      title:'Sustainable Growth',
+      preferredTitle:'sustainable growth',
+      targetTitle:'Tăng trưởng kinh tế bền vững',
+      definition:'Balanced long-term economic expansion.',
+      sourceRefs:['Notes · Page 1','Notes · Page 1'],
+      termIds:['t1','t2','t1'],
+      prerequisiteIds:[],
+    }],
+    terms:[
+      {id:'t1',original:'tăng trưởng kinh tế bền vững',translation:'sustainable economic growth',definition:'Balanced expansion.',example:'Tăng trưởng kinh tế bền vững rất quan trọng.',ref:'Notes · Page 1'},
+      {id:'t2',original:'lạm phát',translation:'inflation',definition:'Sustained rise in prices.',example:'Lạm phát làm giảm sức mua.',ref:'Notes · Page 1'},
+    ],
+  };
+  const coreCheck=validateStudyOutput(JSON.stringify(vnCore),vnReq);
+  assert.equal(coreCheck.ok,true);
+  assert.equal(coreCheck.data.terms[0].original,'Tăng trưởng\nkinh tế bền vững');
+  assert.equal(coreCheck.data.terms[1].ref,'Notes · Page 2');
+  assert.equal(coreCheck.data.terms[1].original,'Lạm phát');
+  assert.equal(coreCheck.data.concepts[0].title,'sustainable growth');
+  assert.deepEqual(coreCheck.data.concepts[0].sourceRefs,['Notes · Page 1']);
+  assert.deepEqual(coreCheck.data.concepts[0].termIds,['t1','t2']);
+
+  const badRef=structuredClone(vnCore);badRef.terms[0].ref='Page 99';
+  const degradedRef=validateStudyOutput(JSON.stringify(badRef),vnReq);
+  assert.equal(degradedRef.ok,true);
+  assert.equal(degradedRef.completeness,'partial');
+  assert.deepEqual(degradedRef.degradation,{status:'partial',keptTerms:1,discardedTerms:1,reasons:['ungrounded_term']});
+  assert.deepEqual(degradedRef.data.terms.map(t=>t.id),['t2']);
+  assert.deepEqual(degradedRef.data.concepts[0].termIds,['t2']);
+  const badConcept=structuredClone(vnCore);badConcept.concepts[0].title='Completely different';
+  assert.equal(validateStudyOutput(JSON.stringify(badConcept),vnReq).code,'invalid_concept');
+
+  const diagScope={...input,operation:'questions',mode:'diagnostic',concepts:[{id:'c',title:'Opportunity cost'}],terms:[{id:'t',original:'機会費用'}],avoid:[]};
+  const diagNormalized={
+    questions:structuredClone(valid.questions.filter(q=>q.mode==='diagnostic')).map((q,idx)=>{
+      if(idx===0){
+        return {...q,assessedTermIds:['t'],passage:'   ',translatedPassage:'',translatedPrompt:`  ${q.prompt.toLowerCase()} `,translatedOptions:q.options.map(o=>` ${o} `)};
+      }
+      if(idx===2){
+        return {...q,termIds:[],assessedTermIds:['t']};
+      }
+      return q;
+    }),
+  };
+  const diagCheck=validateStudyOutput(JSON.stringify(diagNormalized),diagScope);
+  assert.equal(diagCheck.ok,true);
+  assert.deepEqual(diagCheck.data.questions[0].assessedTermIds,[]);
+  assert.equal(diagCheck.data.questions[0].passage,'');
+  assert.equal(diagCheck.data.questions[0].translatedPrompt,diagCheck.data.questions[0].prompt);
+  assert.deepEqual(diagCheck.data.questions[2].termIds,['t']);
+});
+
+test('analyze_core enforces 1-to-1 paragraph alignment, preserves uncertainty, rejects blank titles/omissions/splits, and blocks ambiguous term re-homing',()=>{
+  const threeParaReq={
+    operation:'analyze_core',
+    subject:'Economics',
+    preferred:'English',
+    target:'Vietnamese',
+    consent:true,
+    source:[
+      {ref:'Notes · p. 1',original:'Tăng trưởng kinh tế bền vững đòi hỏi cân bằng giữa sản xuất và môi trường.'},
+      {ref:'Notes · p. 2',original:'Chính sách tài khóa và lạm phát ảnh hưởng đến đầu tư hạ tầng dài hạn.'},
+      {ref:'Notes · p. 3',original:'Lạm phát kéo dài làm giảm sức mua thực tế của hộ gia đình.'},
+    ],
+  };
+  const baseCore={
+    objectives:['Explain sustainable growth, fiscal policy, and inflation.'],
+    concepts:[{
+      id:'c1',
+      title:'Macroeconomic Balance',
+      preferredTitle:'Macroeconomic Balance',
+      targetTitle:'Cân bằng kinh tế vĩ mô',
+      definition:'Coordinating growth, fiscal support, and price stability.',
+      sourceRefs:['Notes · p. 1','Notes · p. 2','Notes · p. 3'],
+      termIds:['t1'],
+      prerequisiteIds:[],
+    }],
+    terms:[
+      {id:'t1',original:'Tăng trưởng kinh tế bền vững',translation:'sustainable economic growth',definition:'Balanced long-term growth.',example:'Tăng trưởng kinh tế bền vững là mục tiêu dài hạn.',ref:'Notes · p. 1'},
+    ],
+  };
+
+  // 1. Aligned entries preserve per-paragraph uncertainty and clip oversized titles/uncertainties without splitting NFD/surrogates
+  const longTitle='Sustainable economic growth and macroeconomic coordination across fiscal policy, infrastructure investment, and household purchasing power stability in developing open economies over multiple decades of reform.';
+  const nfdBoundaryTitle=`${'a'.repeat(198)}ậbc`;
+  const longUncertainty=`Uncertain phrasing across fiscal channel ${'x'.repeat(480)} end.`;
+  assert.ok(longTitle.length>200);
+  assert.ok(nfdBoundaryTitle.length>200);
+  assert.ok(longUncertainty.length>500);
+  const alignedCheck=validateStudyOutput(JSON.stringify({
+    ...baseCore,
+    translations:[
+      {title:longTitle,translation:'Sustainable growth balances production and environment.',uncertainty:'Keep distinction between output and ecology.'},
+      {title:nfdBoundaryTitle,translation:'Fiscal policy and inflation shape long-term infrastructure.',uncertainty:longUncertainty},
+      {title:'Household purchasing power',translation:'Prolonged inflation reduces real household purchasing power.',uncertainty:'Check real vs nominal framing.'},
+    ],
+  }),threeParaReq);
+  assert.equal(alignedCheck.ok,true);
+  assert.equal(alignedCheck.data.translations.length,3);
+  assert.ok(alignedCheck.data.translations[0].title.length>0&&alignedCheck.data.translations[0].title.length<=200);
+  assert.equal(alignedCheck.data.translations[1].title,'a'.repeat(198));
+  assert.ok(alignedCheck.data.translations[1].title.length<=200);
+  assert.equal(alignedCheck.data.translations[0].uncertainty,'Keep distinction between output and ecology.');
+  assert.ok(alignedCheck.data.translations[1].uncertainty.length>0&&alignedCheck.data.translations[1].uncertainty.length<=500);
+  assert.equal(alignedCheck.data.translations[2].uncertainty,'Check real vs nominal framing.');
+
+  // 2. Blank titles are never filled with unrelated fallback titles
+  for(const blankTitle of ['','   ']){
+    const res=validateStudyOutput(JSON.stringify({
+      ...baseCore,
+      translations:[
+        {title:'Sustainable growth',translation:'First paragraph.',uncertainty:''},
+        {title:blankTitle,translation:'Second paragraph.',uncertainty:''},
+        {title:'Household impact',translation:'Third paragraph.',uncertainty:''},
+      ],
+    }),threeParaReq);
+    assert.equal(res.code,'translation_coverage');
+  }
+
+  // 3. Merged/omitted translations (< source.length) are never split or padded into complete translations
+  const mergedParagraphs=validateStudyOutput(JSON.stringify({
+    ...baseCore,
+    translations:[{
+      title:'Macroeconomic overview',
+      translation:'Sustainable growth balances production and environment.\n\nFiscal policy supports long-term infrastructure.\n\nProlonged inflation reduces real household purchasing power.',
+      uncertainty:'Check exact term nuance.',
+    }],
+  }),threeParaReq);
+  assert.equal(mergedParagraphs.code,'translation_coverage');
+
+  const partialOmitted=validateStudyOutput(JSON.stringify({
+    ...baseCore,
+    translations:[{
+      title:'Only paragraph 1',
+      translation:'Sustainable growth requires balancing output and ecology. It protects resources. It stabilizes growth.',
+      uncertainty:'',
+    }],
+  }),threeParaReq);
+  assert.equal(partialOmitted.code,'translation_coverage');
+
+  const noSpacesOmitted=validateStudyOutput(JSON.stringify({
+    ...baseCore,
+    translations:[{title:'Compact',translation:'ContinuousTranslationWithoutSpaces',uncertainty:''}],
+  }),threeParaReq);
+  assert.equal(noSpacesOmitted.code,'translation_coverage');
+
+  // 4. Ambiguous over-split translations (> source.length), even with blank padding, are rejected
+  const overSplit=validateStudyOutput(JSON.stringify({
+    ...baseCore,
+    translations:[
+      {title:'Part 1',translation:'Sustainable growth balances production.',uncertainty:''},
+      {title:'Part 2',translation:'It also protects the environment.',uncertainty:''},
+      {title:'Part 3',translation:'Fiscal policy supports infrastructure.',uncertainty:''},
+      {title:'Part 4',translation:'Prolonged inflation reduces purchasing power.',uncertainty:''},
+    ],
+  }),threeParaReq);
+  assert.equal(overSplit.code,'translation_coverage');
+
+  const overSplitWithBlank=validateStudyOutput(JSON.stringify({
+    ...baseCore,
+    translations:[
+      {title:'Part 1',translation:'First.',uncertainty:''},
+      {title:'Extra',translation:'   ',uncertainty:''},
+      {title:'Part 2',translation:'Second.',uncertainty:''},
+      {title:'Part 3',translation:'Third.',uncertainty:''},
+    ],
+  }),threeParaReq);
+  assert.equal(overSplitWithBlank.code,'translation_coverage');
+
+  // 5. Missing/empty translations fail translation_coverage
+  assert.equal(validateStudyOutput(JSON.stringify({...baseCore,translations:[]}),threeParaReq).code,'translation_coverage');
+  assert.equal(validateStudyOutput(JSON.stringify({
+    ...baseCore,
+    translations:[
+      {title:'A',translation:'First paragraph.',uncertainty:''},
+      {title:'B',translation:'   ',uncertainty:''},
+      {title:'C',translation:'Third paragraph.',uncertainty:''},
+    ],
+  }),threeParaReq).code,'translation_coverage');
+
+  // 6. Repeated term across paragraphs must NOT silently re-home to the first matching paragraph;
+  // analyze_core discards the ambiguous term safely while preserving translations, concepts, and objectives
+  const repeatedTermCore={
+    ...baseCore,
+    translations:[
+      {title:'Growth',translation:'Sustainable growth balances production and environment.',uncertainty:''},
+      {title:'Fiscal',translation:'Fiscal policy and inflation affect long-term infrastructure.',uncertainty:''},
+      {title:'Inflation',translation:'Prolonged inflation reduces real household purchasing power.',uncertainty:''},
+    ],
+    terms:[
+      {id:'t1',original:'lạm phát',translation:'inflation',definition:'Sustained price increase.',example:'Lạm phát làm giảm sức mua.',ref:'Notes · p. 1'},
+    ],
+  };
+  const repeatedCheck=validateStudyOutput(JSON.stringify(repeatedTermCore),threeParaReq);
+  assert.equal(repeatedCheck.ok,true);
+  assert.equal(repeatedCheck.completeness,'partial');
+  assert.deepEqual(repeatedCheck.data.terms,[]);
+  assert.deepEqual(repeatedCheck.data.concepts[0].termIds,[]);
+  assert.deepEqual(repeatedCheck.degradation,{status:'partial',keptTerms:0,discardedTerms:1,reasons:['ungrounded_term']});
+});
+
+test('Groq lookup json_validate_failed on Vietnamese physics term avoids server-config blame and preserves request config audit',async()=>{
+  const groqConfig={...env,AI_BASE_URL:'https://api.groq.com/openai/v1',AI_STUDY_MODEL:'openai/gpt-oss-120b'};
+  const context='Trong cơ học, va chạm đàn hồi bảo toàn cả động lượng và động năng của hệ hai vật.';
+  const lookupReq={
+    operation:'lookup',subject:'Physics',preferred:'English',target:'Vietnamese',consent:true,
+    term:'va chạm',context,termOffset:context.indexOf('va chạm'),segmentId:'phys-1:0',
+    sourceTitle:'Cơ học cổ điển',sourceRef:'Cơ học cổ điển · Page 1',
+  };
+  let sentBody=null;
+  const logs=[];
+  const res=await createStudyHandler(groqConfig,async (url,opts)=>{
+    assert.equal(url,'https://api.groq.com/openai/v1/responses');
+    sentBody=JSON.parse(opts.body);
+    return Response.json({
+      error:{
+        code:'json_validate_failed',
+        type:'invalid_request_error',
+        message:'Generated JSON does not match the expected schema',
+        failed_generation:'{"equivalent":"collision","meaning":"va chạm...',
+      },
+    },{
+      status:400,
+      headers:{'x-groq-request-id':'req_01arz3ndektsv4rrffq69g5fav','x-ratelimit-limit-tokens':'8000','x-ratelimit-remaining-tokens':'7200','x-ratelimit-reset-tokens':'6s'},
+    });
+  },{onStudyFailure:d=>logs.push(d)})(post(lookupReq));
+
+  assert.equal(sentBody.model,'openai/gpt-oss-120b');
+  assert.equal(sentBody.max_output_tokens,1100);
+  assert.deepEqual(sentBody.reasoning,{effort:'low'});
+  assert.equal(Object.hasOwn(sentBody.text.format,'strict'),false);
+  assert.equal(sentBody.text.format.schema.additionalProperties,false);
+  assert.deepEqual(sentBody.text.format.schema.required,['equivalent','meaning','explanation','sense','relatedTerms']);
+  assert.equal(res.status,502);
+  assert.equal(res.headers.get('x-study-provider-error'),'json_validate_failed');
+  const body=await res.json();
+  assert.equal(body.code,'provider_http');
+  assert.match(body.error,/invalidly structured output/i);
+  assert.doesNotMatch(body.error,/server configuration/i);
+  assert.doesNotMatch(JSON.stringify(body),/failed_generation|Generated JSON does not match/);
+  assert.equal(logs.length,1);
+  assert.equal(logs[0].failureStage,'provider_http');
+  assert.equal(logs[0].errorCode,'json_validate_failed');
+  assert.equal(logs[0].operation,'lookup');
+
+  // Verify Groq request config matrix across all 7 operations
+  const expectedOps=[
+    [{...input,operation:'analyze'},4200,true],
+    [{...input,operation:'analyze_core'},2600,true],
+    [{...input,operation:'analyze_practice',concepts:[{id:'c1',title:'Opportunity cost',sourceRefs:['Page 1']}],terms:[{id:'t1',original:'機会費用'}],avoid:[]},3000,true],
+    [{...input,operation:'questions',mode:'diagnostic',concepts:[{id:'c1',title:'Opportunity cost',sourceRefs:['Page 1']}],terms:[{id:'t1',original:'機会費用'}],avoid:[]},3000,true],
+    [{...input,operation:'feedback',prompt:'Explain.',expected:'Expected.',answer:'Answer.'},1200,false],
+    [lookupReq,1100,true],
+    [{operation:'vocabulary',subject:'Physics',preferred:'English',target:'Vietnamese',consent:true,entries:[{id:'e1',term:'va chạm',equivalent:'collision',meaning:'Interaction between colliding bodies.',context}]},650,false],
+  ];
+  for(const [opReq,expectedCap,expectsLowReasoning] of expectedOps){
+    let captured;
+    await createStudyHandler(groqConfig,async (_url,opts)=>{
+      captured=JSON.parse(opts.body);
+      return Response.json({error:{code:'json_validate_failed',type:'invalid_request_error',message:'bad'}},{status:400});
+    })(post(opReq));
+    assert.equal(captured.max_output_tokens,expectedCap,opReq.operation);
+    assert.equal(Object.hasOwn(captured.text.format,'strict'),false,opReq.operation);
+    assert.equal(captured.text.format.schema.additionalProperties,false,opReq.operation);
+    if(expectsLowReasoning)assert.deepEqual(captured.reasoning,{effort:'low'},opReq.operation);
+    else assert.equal(Object.hasOwn(captured,'reasoning'),false,opReq.operation);
+  }
+  for(const nonGptOssConfig of [env,{...env,AI_BASE_URL:'https://api.groq.com/openai/v1',AI_STUDY_MODEL:'llama-3.3-70b-versatile'}]){
+    let captured;
+    await createStudyHandler(nonGptOssConfig,async (_url,opts)=>{
+      captured=JSON.parse(opts.body);
+      return Response.json({error:{code:'json_validate_failed',type:'invalid_request_error',message:'bad'}},{status:400});
+    })(post(lookupReq));
+    assert.equal(captured.max_output_tokens,1100);
+    assert.equal(Object.hasOwn(captured,'reasoning'),false);
+  }
+});
+
+test('cross-operation regression guard: question-generation routing and shared token state never alter lookup or vocabulary requests',async()=>{
+  const groqConfig={...env,AI_BASE_URL:'https://api.groq.com/openai/v1',AI_STUDY_MODEL:'openai/gpt-oss-120b'};
+  const context='Trong cơ học, va chạm đàn hồi bảo toàn cả động lượng và động năng của hệ hai vật.';
+  const lookupReq={
+    operation:'lookup',subject:'Physics',preferred:'English',target:'Vietnamese',consent:true,
+    term:'va chạm',context,termOffset:context.indexOf('va chạm'),segmentId:'phys-1:0',
+    sourceTitle:'Cơ học cổ điển',sourceRef:'Cơ học cổ điển · Page 1',
+  };
+  const vocabReq={
+    operation:'vocabulary',subject:'Physics',preferred:'English',target:'Vietnamese',consent:true,
+    entries:[
+      {id:'e1',term:'va chạm',equivalent:'elastic collision',meaning:'Interaction conserving kinetic energy.',context},
+      {id:'e2',term:'động lượng',equivalent:'momentum',meaning:'Product of mass and velocity.',context},
+      {id:'e3',term:'động năng',equivalent:'kinetic energy',meaning:'Energy of motion.',context},
+    ],
+  };
+
+  // 1. Format and instruction isolation across operations
+  const beforeLookupFmt=structuredClone(studyFormat({operation:'lookup'}));
+  const beforeVocabFmt=structuredClone(studyFormat({operation:'vocabulary'}));
+  const beforeFeedbackFmt=structuredClone(studyFormat({operation:'feedback'}));
+  for(const mode of ['diagnostic','terminology','reading','instructions','independent','review']){
+    studyFormat({operation:'questions',mode});
+  }
+  for(const transferMode of ['application','reading','instructions']){
+    for(const writing of [false,true]){
+      studyFormat({operation:'questions',mode:'transfer',transferMode,writing});
+    }
+  }
+  studyFormat({operation:'analyze_core'});
+  studyFormat({operation:'analyze_practice'});
+  assert.deepEqual(studyFormat({operation:'lookup'}),beforeLookupFmt);
+  assert.deepEqual(studyFormat({operation:'vocabulary'}),beforeVocabFmt);
+  assert.deepEqual(studyFormat({operation:'feedback'}),beforeFeedbackFmt);
+  assert.deepEqual(studyFormat({operation:'lookup'}),formats.lookup);
+  assert.deepEqual(studyFormat({operation:'vocabulary'}),formats.vocabulary);
+
+  const physicsLookupInstr=studyInstructions(lookupReq);
+  const econLookupInstr=studyInstructions({...lookupReq,subject:'Economics'});
+  const vocabInstr=studyInstructions(vocabReq);
+  assert.doesNotMatch(physicsLookupInstr,/analyze_core|transferMode|preferred-concept|diagnostic items/i);
+  assert.doesNotMatch(econLookupInstr,/analyze_core|transferMode|preferred-concept|diagnostic items/i);
+  assert.doesNotMatch(vocabInstr,/analyze_core|transferMode|preferred-concept|diagnostic items/i);
+
+  // 2. Shared handler instance: running analyze_core -> diagnostic -> analyze_practice must not alter or block lookup/vocabulary
+  const lookupReply={
+    equivalent:'collision',
+    meaning:'An interaction between two bodies in which they exchange momentum and energy.',
+    explanation:'In elastic collisions, both total momentum and kinetic energy of the two-body system remain conserved.',
+    sense:'academic',
+    relatedTerms:['động lượng','động năng'],
+  };
+  const vocabReply={items:[{kind:'cloze',entryId:'e1',distractorIds:[]}]};
+  const coreOnly={translations:valid.translations,objectives:valid.objectives,concepts:valid.concepts,terms:valid.terms};
+  const diagReply={questions:valid.questions.filter(q=>q.mode==='diagnostic').map(({transferMode:_tm,rubric:_r,...rest})=>rest)};
+  const practiceOnly={questions:valid.questions.filter(q=>q.mode!=='diagnostic').map(({transferMode:_tm,rubric:_r,...rest})=>rest)};
+
+  let baselineLookupBody;
+  const standaloneHandler=createStudyHandler(groqConfig,async (_url,opts)=>{
+    baselineLookupBody=JSON.parse(opts.body);
+    return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(lookupReply)}]}]});
+  });
+  const standaloneRes=await standaloneHandler(post(lookupReq));
+  assert.equal(standaloneRes.status,200);
+
+  const sequenceBodies=[];
+  const sharedHandler=createStudyHandler(groqConfig,async (_url,opts)=>{
+    const body=JSON.parse(opts.body);
+    sequenceBodies.push(body);
+    const parsedInput=JSON.parse(body.input);
+    const rateHeaders={'x-ratelimit-limit-tokens':'8000','x-ratelimit-remaining-tokens':'5000','x-ratelimit-reset-tokens':'10s','x-ratelimit-limit-requests':'100','x-ratelimit-remaining-requests':'95','x-ratelimit-reset-requests':'1s'};
+    if(parsedInput.operation==='analyze_core')return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(coreOnly)}]}]},{headers:rateHeaders});
+    if(parsedInput.operation==='questions')return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(diagReply)}]}]},{headers:rateHeaders});
+    if(parsedInput.operation==='analyze_practice')return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(practiceOnly)}]}]},{headers:rateHeaders});
+    if(parsedInput.operation==='lookup')return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(lookupReply)}]}]},{headers:rateHeaders});
+    return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(vocabReply)}]}]},{headers:rateHeaders});
+  });
+
+  assert.equal((await sharedHandler(post({...input,operation:'analyze_core'}))).status,200);
+  assert.equal((await sharedHandler(post({...input,operation:'questions',mode:'diagnostic',concepts:[{id:'c',title:'Opportunity cost',sourceRefs:['Page 1']}],terms:[{id:'t',original:'機会費用'}],avoid:[]}))).status,200);
+  assert.equal((await sharedHandler(post({...input,operation:'analyze_practice',concepts:[{id:'c',title:'Opportunity cost',sourceRefs:['Page 1']}],terms:[{id:'t',original:'機会費用'}],avoid:[]}))).status,200);
+
+  const afterLookupRes=await sharedHandler(post(lookupReq));
+  assert.equal(afterLookupRes.status,200);
+  const afterLookupJson=await afterLookupRes.json();
+  assert.equal(afterLookupJson.term,'va chạm');
+  assert.equal(afterLookupJson.segmentId,'phys-1:0');
+  assert.equal(afterLookupJson.sourceRef,'Cơ học cổ điển · Page 1');
+  assert.deepEqual(sequenceBodies[3],baselineLookupBody);
+
+  const afterVocabRes=await sharedHandler(post(vocabReq));
+  assert.equal(afterVocabRes.status,200);
+  assert.equal(sequenceBodies[4].max_output_tokens,650);
+  assert.equal(sequenceBodies[4].text.format.name,'study_vocabulary');
+  assert.equal(Object.hasOwn(sequenceBodies[4],'reasoning'),false);
+});
+
+test('analyze_core degrades gracefully across Economics, Physics, Law, Computer Science, History, and irregular PDF text without relaxing grounding',async()=>{
+  assert.match(studyInstructions({operation:'analyze_core',subject:'History',preferred:'English',target:'Vietnamese',consent:true,source:[{ref:'p1',original:'abc'}]}),/0–8 key terms/);
+  assert.match(studyInstructions(input),/1–8 key terms/);
+
+  const scenarios=[
+    {
+      name:'Economics mixed valid + ungrounded + duplicate IDs',
+      req:{
+        operation:'analyze_core',subject:'Economics',preferred:'English',target:'Vietnamese',consent:true,
+        source:[{ref:'Econ · p. 1',original:'Chi phí cơ hội tăng khi nguồn lực bị giới hạn bởi ràng buộc ngân sách.'}],
+      },
+      output:{
+        translations:[{title:'Opportunity cost and budget limits',translation:'Opportunity cost rises when resources are constrained by a budget limit.',uncertainty:''}],
+        objectives:['Define opportunity cost under a budget constraint.'],
+        concepts:[
+          {id:'c1',title:'Opportunity Cost',preferredTitle:'Opportunity Cost',targetTitle:'Chi phí cơ hội',definition:'The value of the best forgone alternative.',sourceRefs:['Econ · p. 1'],termIds:['t1','t_bad'],prerequisiteIds:[]},
+          {id:'c2',title:'Budget Constraint',preferredTitle:'Budget Constraint',targetTitle:'Ràng buộc ngân sách',definition:'The limit imposed by available resources.',sourceRefs:['Econ · p. 1'],termIds:['t_bad'],prerequisiteIds:['c1']},
+        ],
+        terms:[
+          {id:'t1',original:'Chi phí cơ hội',translation:'opportunity cost',definition:'Value of the next-best alternative.',example:'Chi phí cơ hội tăng dần.',ref:'Econ · p. 1'},
+          {id:'t_bad',original:'tổn thất phúc lợi xã hội',translation:'deadweight loss',definition:'Loss of total surplus.',example:'Thuế tạo ra tổn thất phúc lợi.',ref:'Econ · p. 1'},
+          {id:'t1',original:'ràng buộc ngân sách',translation:'budget constraint',definition:'Limit on spending.',example:'Ràng buộc ngân sách giới hạn tiêu dùng.',ref:'Econ · p. 1'},
+        ],
+      },
+      expectedStatus:200,
+      expectedCompleteness:'partial',
+      expectedTerms:['Chi phí cơ hội'],
+      expectedConceptTerms:[['t1'],[]],
+      expectedDegradation:{status:'partial',keptTerms:1,discardedTerms:2,reasons:['ungrounded_term','invalid_term']},
+    },
+    {
+      name:'Physics mixed valid + wrong-script + ungrounded term',
+      req:{
+        operation:'analyze_core',subject:'Physics',preferred:'English',target:'Japanese',consent:true,
+        source:[{ref:'Phys · p. 2',original:'弾性衝突では運動量と運動エネルギーが保存される。'}],
+      },
+      output:{
+        translations:[{title:'Elastic collisions',translation:'In an elastic collision, momentum and kinetic energy are conserved.',uncertainty:''}],
+        objectives:['Explain conservation in elastic collisions.'],
+        concepts:[{id:'c1',title:'Elastic Collision',preferredTitle:'Elastic Collision',targetTitle:'弾性衝突',definition:'A collision conserving momentum and kinetic energy.',sourceRefs:['Phys · p. 2'],termIds:['t1','t_lang','t_ghost'],prerequisiteIds:[]}],
+        terms:[
+          {id:'t1',original:'運動量',translation:'momentum',definition:'Product of mass and velocity.',example:'運動量は保存される。',ref:'Phys · p. 2'},
+          {id:'t_lang',original:'運動エネルギー',translation:'運動エネルギーは物体の動きに伴うエネルギーです',definition:'Energy of motion.',example:'Kinetic energy stays constant in an elastic collision.',ref:'Phys · p. 2'},
+          {id:'t_ghost',original:'非弾性散乱',translation:'inelastic scattering',definition:'Scattering without energy conservation.',example:'非弾性散乱は異なる。',ref:'Phys · p. 2'},
+        ],
+      },
+      expectedStatus:200,
+      expectedCompleteness:'partial',
+      expectedTerms:['運動量'],
+      expectedConceptTerms:[['t1']],
+      expectedDegradation:{status:'partial',keptTerms:1,discardedTerms:2,reasons:['wrong_term_language','ungrounded_term']},
+    },
+    {
+      name:'Law with blank/malformed term and valid grounded term',
+      req:{
+        operation:'analyze_core',subject:'Law',preferred:'English',target:'French',consent:true,
+        source:[{ref:'Law · Art. 1',original:'La responsabilité civile suppose un dommage, un fait générateur et un lien de causalité.'}],
+      },
+      output:{
+        translations:[{title:'Civil liability elements',translation:'Civil liability requires damage, a triggering act, and a causal link.',uncertainty:''}],
+        objectives:['Identify the three elements of civil liability.'],
+        concepts:[{id:'c1',title:'Civil Liability',preferredTitle:'Civil Liability',targetTitle:'Responsabilité civile',definition:'Obligation to repair harm caused to another.',sourceRefs:['Law · Art. 1'],termIds:['t1','t_empty'],prerequisiteIds:[]}],
+        terms:[
+          {id:'t1',original:'lien de causalité',translation:'causal link',definition:'Direct causal connection between act and damage.',example:'Le demandeur prouve le lien de causalité.',ref:'Law · Art. 1'},
+          {id:'t_empty',original:'dommage',translation:'   ',definition:'Harm suffered.',example:'Le dommage est réparable.',ref:'Law · Art. 1'},
+        ],
+      },
+      expectedStatus:200,
+      expectedCompleteness:'partial',
+      expectedTerms:['lien de causalité'],
+      expectedConceptTerms:[['t1']],
+      expectedDegradation:{status:'partial',keptTerms:1,discardedTerms:1,reasons:['invalid_term']},
+    },
+    {
+      name:'Computer Science sparse excerpt with 0 extracted terms',
+      req:{
+        operation:'analyze_core',subject:'Computer Science',preferred:'English',target:'Spanish',consent:true,
+        source:[{ref:'CS · Slide 4',original:'Cuando los datos caben en memoria local, el recorrido secuencial evita esperas innecesarias.'}],
+      },
+      output:{
+        translations:[{title:'Sequential scan in local memory',translation:'When data fits in local memory, a sequential pass avoids unnecessary waits.',uncertainty:''}],
+        objectives:['Explain why sequential passes perform well in local memory.'],
+        concepts:[{id:'c1',title:'Locality of Sequential Access',preferredTitle:'Locality of Sequential Access',targetTitle:'Recorrido secuencial',definition:'Scanning contiguous in-memory data avoids extra delays.',sourceRefs:['CS · Slide 4'],termIds:[],prerequisiteIds:[]}],
+        terms:[],
+      },
+      expectedStatus:200,
+      expectedCompleteness:'complete',
+      expectedTerms:[],
+      expectedConceptTerms:[[]],
+      expectedDegradation:null,
+    },
+    {
+      name:'History narrative with all ungrounded terms dropped safely',
+      req:{
+        operation:'analyze_core',subject:'History',preferred:'English',target:'German',consent:true,
+        source:[{ref:'Hist · p. 12',original:'Im Frühjahr 1848 versammelten sich Abgeordnete aus vielen deutschen Ländern in Frankfurt.'}],
+      },
+      output:{
+        translations:[{title:'Frankfurt gathering of 1848',translation:'In spring 1848, delegates from many German states gathered in Frankfurt.',uncertainty:''}],
+        objectives:['Contextualize the spring 1848 gathering in Frankfurt.'],
+        concepts:[{id:'c1',title:'1848 Frankfurt Assembly',preferredTitle:'1848 Frankfurt Assembly',targetTitle:'Versammlung in Frankfurt 1848',definition:'Delegates from German states convened in spring 1848.',sourceRefs:['Hist · p. 12'],termIds:['t_para'],prerequisiteIds:[]}],
+        terms:[
+          {id:'t_para',original:'Paulskirchenverfassung',translation:'Frankfurt Constitution',definition:'Draft constitution.',example:'Die Paulskirchenverfassung wurde beraten.',ref:'Hist · p. 12'},
+        ],
+      },
+      expectedStatus:200,
+      expectedCompleteness:'partial',
+      expectedTerms:[],
+      expectedConceptTerms:[[]],
+      expectedDegradation:{status:'partial',keptTerms:0,discardedTerms:1,reasons:['ungrounded_term']},
+    },
+    {
+      name:'Irregular PDF-extracted text with line wraps, soft hyphens/spaces, NFD diacritics, and one fabricated term',
+      req:{
+        operation:'analyze_core',subject:'Economics',preferred:'English',target:'Vietnamese',consent:true,
+        source:[{ref:'PDF · Page 3',original:'Cân   bằng\nthị   trường   đạt   được   khi   lượng\ncung   bằng   lượng   cầu.'}],
+      },
+      output:{
+        translations:[{title:'Market equilibrium',translation:'Market equilibrium is reached when quantity supplied equals quantity demanded.',uncertainty:''}],
+        objectives:['State the condition for market equilibrium.'],
+        concepts:[{id:'c1',title:'Market Equilibrium',preferredTitle:'Market Equilibrium',targetTitle:'Cân bằng thị trường',definition:'Quantity supplied equals quantity demanded.',sourceRefs:['PDF · Page 3'],termIds:['t_pdf','t_invented'],prerequisiteIds:[]}],
+        terms:[
+          {id:'t_pdf',original:'cân bằng thị trường',translation:'market equilibrium',definition:'State where supply matches demand.',example:'Cân bằng thị trường ổn định giá.',ref:'PDF · Page 3'},
+          {id:'t_invented',original:'giá trần bắt buộc',translation:'binding price ceiling',definition:'Regulated maximum price.',example:'Giá trần gây thiếu hụt.',ref:'PDF · Page 3'},
+        ],
+      },
+      expectedStatus:200,
+      expectedCompleteness:'partial',
+      expectedTerms:['Cân   bằng\nthị   trường'],
+      expectedConceptTerms:[['t_pdf']],
+      expectedDegradation:{status:'partial',keptTerms:1,discardedTerms:1,reasons:['ungrounded_term']},
+    },
+  ];
+
+  for(const s of scenarios){
+    const handler=createStudyHandler(env,fake(s.output));
+    const res=await handler(post(s.req));
+    assert.equal(res.status,s.expectedStatus,s.name);
+    assert.equal(res.headers.get('x-study-completeness'),s.expectedCompleteness,s.name);
+    const body=await res.json();
+    assert.equal(body.completeness,s.expectedCompleteness,s.name);
+    assert.deepEqual(body.translations,s.output.translations,s.name);
+    assert.deepEqual(body.objectives,s.output.objectives,s.name);
+    assert.deepEqual(body.terms.map(t=>t.original),s.expectedTerms,s.name);
+    assert.deepEqual(body.concepts.map(c=>c.termIds),s.expectedConceptTerms,s.name);
+    if(s.expectedDegradation)assert.deepEqual(body.degradation,s.expectedDegradation,s.name);
+    else assert.equal(Object.hasOwn(body,'degradation'),false,s.name);
+  }
+
+  // Referential integrity & academic grounding safeguards remain strict:
+  // 1) Completely fabricated concept.termIds (never in terms) still fails ungrounded_concept
+  const hallucinatedConceptRef={
+    operation:'analyze_core',subject:'Physics',preferred:'English',target:'Japanese',consent:true,
+    source:[{ref:'p1',original:'運動量は保存される。'}],
+  };
+  const hallucinatedOutput={
+    translations:[{title:'Momentum',translation:'Momentum is conserved.',uncertainty:''}],
+    objectives:['State conservation of momentum.'],
+    concepts:[{id:'c1',title:'Momentum',preferredTitle:'Momentum',targetTitle:'運動量',definition:'Mass times velocity.',sourceRefs:['p1'],termIds:['t_never_existed'],prerequisiteIds:[]}],
+    terms:[{id:'t1',original:'運動量',translation:'momentum',definition:'Mass times velocity.',example:'運動量を計算する。',ref:'p1'}],
+  };
+  assert.equal(validateStudyOutput(JSON.stringify(hallucinatedOutput),hallucinatedConceptRef).code,'ungrounded_concept');
+
+  // 2) Missing translation coverage still fails even when terms are empty/valid
+  const missingTrans=structuredClone(hallucinatedOutput);
+  missingTrans.concepts[0].termIds=['t1'];
+  missingTrans.translations=[];
+  assert.equal(validateStudyOutput(JSON.stringify(missingTrans),hallucinatedConceptRef).code,'translation_coverage');
+
+  // 3) Cyclic concept prerequisites still fail
+  const cyclicConcepts={
+    translations:[{title:'Momentum',translation:'Momentum is conserved.',uncertainty:''}],
+    objectives:['State conservation of momentum.'],
+    concepts:[
+      {id:'c1',title:'A',preferredTitle:'A',targetTitle:'A',definition:'Def A.',sourceRefs:['p1'],termIds:[],prerequisiteIds:['c2']},
+      {id:'c2',title:'B',preferredTitle:'B',targetTitle:'B',definition:'Def B.',sourceRefs:['p1'],termIds:[],prerequisiteIds:['c1']},
+    ],
+    terms:[],
+  };
+  assert.equal(validateStudyOutput(JSON.stringify(cyclicConcepts),hallucinatedConceptRef).code,'cyclic_prerequisites');
+
+  // 4) Runaway >12 terms still rejected as invalid_glossary_size rather than silently truncated
+  const oversizedTerms={
+    translations:[{title:'Momentum',translation:'Momentum is conserved.',uncertainty:''}],
+    objectives:['State conservation of momentum.'],
+    concepts:[{id:'c1',title:'Momentum',preferredTitle:'Momentum',targetTitle:'運動量',definition:'Mass times velocity.',sourceRefs:['p1'],termIds:[],prerequisiteIds:[]}],
+    terms:Array.from({length:13},(_,idx)=>({id:`t${idx}`,original:'運動量',translation:'momentum',definition:'Def.',example:'運動量。',ref:'p1'})),
+  };
+  assert.equal(validateStudyOutput(JSON.stringify(oversizedTerms),hallucinatedConceptRef).code,'invalid_glossary_size');
 });

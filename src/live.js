@@ -33,9 +33,16 @@ async function requestStudy(c, payload) {
       const impossibleDemand=result?.code==='token_limit_exceeded'||paceStatus==='exceeds_limit';
       if(impossibleDemand)paceMs=0;
       else if(response.status===429&&paceMs<=0)paceMs=CONSERVATIVE_429_FALLBACK_PACE_MS;
-      const err=new Error(result?.error||'The study server did not return a result. Check your connection.');
+      const providerErrorCode=response.headers?.get?.('x-study-provider-error')?.trim()||'';
+      const fallbackError=response.status>=500
+        ?'The AI service could not complete this request right now. Try again.'
+        :'The study server did not return a result. Check your connection.';
+      const err=new Error(result?.error||fallbackError);
       if(result?.code)err.code=result.code;
       else if(paceStatus==='exceeds_limit')err.code='token_limit_exceeded';
+      const validationCode=response.headers?.get?.('x-study-validation-code')?.trim()||'';
+      if(validationCode)err.validationCode=validationCode;
+      if(providerErrorCode)err.providerErrorCode=providerErrorCode;
       err.paceMs=paceMs;
       err.paceStatus=paceStatus||undefined;
       err.rateState=rateState;
@@ -190,6 +197,8 @@ const writeCache=(material,key,result,minEntries=MAX_ANALYSIS_CACHE_ENTRIES,prot
 };
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const materialPacing=new WeakMap();
+const VALIDATION_ERROR_CODES=new Set(['output_validation','output_schema','output_json']);
+const isStageValidationError=err=>Boolean(err&&(VALIDATION_ERROR_CODES.has(err.code)||err.validationCode));
 
 function formatRetryLaterMessage(remainingMs,{inProgress=false,autoWaitLimitMs=MAX_AUTO_WAIT_MS}={}) {
   const secs=Math.max(1,Math.ceil(remainingMs/1000));
@@ -206,6 +215,13 @@ export async function analyzeMaterial(c,material,onProgress=()=>{},{wait=pause,n
   const originalSections=c.sections?.filter(s=>s.materialId===material.id)??[];
   const result={sections:[],concepts:[],terms:[],questions:[],objectives:[]};
   const seenKeys=new Set();
+  let partialChunks=0;
+  let droppedTerms=0;
+  let emptyGlossaryChunks=0;
+  let missingDiagnosticChunks=0;
+  let missingPracticeChunks=0;
+  const droppedReasons=new Set();
+  const stageValidationReasons=new Set();
   const minCacheLimit=Math.max(MAX_ANALYSIS_CACHE_ENTRIES,groups.length*3);
   const activeCacheKeys=new Set();
   const estimatePayloadTokens=nextPayload=>estimateStudyRequestTokenBreakdown({
@@ -359,6 +375,12 @@ export async function analyzeMaterial(c,material,onProgress=()=>{},{wait=pause,n
       if(!usableCore(core,source))throw new Error('The study server did not return usable learning aids for this excerpt. Try again.');
       writeCache(material,coreKey,core,minCacheLimit,activeCacheKeys);
     }
+    if(core.completeness==='partial'||core.degradation?.status==='partial'||(core.degradation?.discardedTerms??0)>0){
+      partialChunks++;
+      droppedTerms+=Number(core.degradation?.discardedTerms||0);
+      for(const r of core.degradation?.reasons??[])droppedReasons.add(r);
+    }
+    if(!core.terms.length)emptyGlossaryChunks++;
 
     const coreFingerprint=[core.concepts.map(x=>[x.id,x.sourceRefs,x.termIds]),core.terms.map(x=>[x.id,x.original,x.ref])];
     const {eligible,diagSource,diagTerms,diagConcepts}=allocateDiagnosticConcepts(core,source);
@@ -368,31 +390,45 @@ export async function analyzeMaterial(c,material,onProgress=()=>{},{wait=pause,n
     activeCacheKeys.add(diagKey);
     const cachedDiag=cacheEntries(material).find(x=>x?.key===diagKey)?.result;
     const diagHit=usableQuestionBatch(cachedDiag,core,source,{mode:'diagnostic',allowedConceptIds:diagConceptIds});
-    let diagData=cachedDiag;
+    let diagData=diagHit?cachedDiag:null;
     if(!diagHit){
       onProgress(i+1,groups.length,'diagnostic');
-      const res=await runRequest(i+1,{operation:'questions',source:diagSource,terms:diagTerms,concepts:diagConcepts,mode:'diagnostic',avoid:[]});
-      diagData=res.data;
-      if(!usableQuestionBatch(diagData,core,source,{mode:'diagnostic',allowedConceptIds:diagConceptIds}))throw new Error('The study server did not return usable learning aids (diagnostic questions) for this excerpt. Try again.');
-      writeCache(material,diagKey,diagData,minCacheLimit,activeCacheKeys);
+      try{
+        const res=await runRequest(i+1,{operation:'questions',source:diagSource,terms:diagTerms,concepts:diagConcepts,mode:'diagnostic',avoid:[]});
+        diagData=res.data;
+        if(!usableQuestionBatch(diagData,core,source,{mode:'diagnostic',allowedConceptIds:diagConceptIds}))throw new Error('The study server did not return usable learning aids (diagnostic questions) for this excerpt. Try again.');
+        writeCache(material,diagKey,diagData,minCacheLimit,activeCacheKeys);
+      }catch(err){
+        if(!isStageValidationError(err))throw err;
+        diagData=null;
+        missingDiagnosticChunks++;
+        stageValidationReasons.add(err.validationCode||err.code||'output_validation');
+      }
     }
 
     const practiceRefs=new Set(eligible.flatMap(item=>item.validRefs));
     const practiceSource=source.filter(s=>practiceRefs.has(s.ref));
     const practiceTerms=core.terms.filter(t=>practiceRefs.has(t.ref)).slice(0,20).map(({id:tid,original})=>({id:tid,original}));
     const practiceConcepts=eligible.slice(0,15).map(item=>({id:item.concept.id,title:item.concept.title.slice(0,250),sourceRefs:item.validRefs}));
-    const avoid=diagData.questions.map(q=>[q.passage,q.prompt].filter(Boolean).join(' — ').slice(0,450)).filter(Boolean).slice(-12);
-    const practiceKey=JSON.stringify([ANALYSIS_CACHE_VERSION,'analyze_practice',material.title,c.subject,c.preferred,c.target,practiceSource,coreFingerprint,avoid]);
+    const avoid=(diagData?.questions??[]).map(q=>[q.passage,q.prompt].filter(Boolean).join(' — ').slice(0,450)).filter(Boolean).slice(-12);
+    const practiceKey=JSON.stringify([ANALYSIS_CACHE_VERSION,'analyze_practice',material.title,c.subject,c.preferred,c.target,practiceSource,coreFingerprint]);
     activeCacheKeys.add(practiceKey);
     const cachedPractice=cacheEntries(material).find(x=>x?.key===practiceKey)?.result;
     const practiceHit=usableQuestionBatch(cachedPractice,core,source,{mode:'practice'});
-    let practiceData=cachedPractice;
+    let practiceData=practiceHit?cachedPractice:null;
     if(!practiceHit){
       onProgress(i+1,groups.length,'practice');
-      const res=await runRequest(i+1,{operation:'analyze_practice',source:practiceSource,terms:practiceTerms,concepts:practiceConcepts,avoid});
-      practiceData=res.data;
-      if(!usableQuestionBatch(practiceData,core,source,{mode:'practice'}))throw new Error('The study server did not return usable learning aids (practice questions) for this excerpt. Try again.');
-      writeCache(material,practiceKey,practiceData,minCacheLimit,activeCacheKeys);
+      try{
+        const res=await runRequest(i+1,{operation:'analyze_practice',source:practiceSource,terms:practiceTerms,concepts:practiceConcepts,avoid});
+        practiceData=res.data;
+        if(!usableQuestionBatch(practiceData,core,source,{mode:'practice'}))throw new Error('The study server did not return usable learning aids (practice questions) for this excerpt. Try again.');
+        writeCache(material,practiceKey,practiceData,minCacheLimit,activeCacheKeys);
+      }catch(err){
+        if(!isStageValidationError(err))throw err;
+        practiceData=null;
+        missingPracticeChunks++;
+        stageValidationReasons.add(err.validationCode||err.code||'output_validation');
+      }
     }
 
     const prior=originalSections[i];
@@ -408,7 +444,7 @@ export async function analyzeMaterial(c,material,onProgress=()=>{},{wait=pause,n
     for(const concept of core.concepts)result.concepts.push({...concept,id:conceptMap.get(concept.id),materialId:material.id,sourceExcerpt,termIds:concept.termIds.map(t=>termMap.get(t)),prerequisiteIds:concept.prerequisiteIds.map(x=>conceptMap.get(x))});
     result.sections.push({id:sourceExcerpt.sectionId,materialId:material.id,title:core.translations[0].title,ref:source[0].ref,paragraphs:source.map((p,j)=>({...p,translation:core.translations[j].translation,uncertainty:core.translations[j].uncertainty}))});
     result.objectives.push(...core.objectives);
-    for(const q of [...diagData.questions,...practiceData.questions]){
+    for(const q of [...(diagData?.questions??[]),...(practiceData?.questions??[])]){
       const key=itemKey(q);
       if(seenKeys.has(key))continue;
       seenKeys.add(key);
@@ -417,6 +453,25 @@ export async function analyzeMaterial(c,material,onProgress=()=>{},{wait=pause,n
   }
   const tail=materialPacing.get(material);
   if(tail&&(tail.until||0)<=now()&&!tail.policyBlocked)materialPacing.delete(material);
+  const hasMissingStages=missingDiagnosticChunks>0||missingPracticeChunks>0;
+  result.completeness=partialChunks>0||hasMissingStages?'partial':'complete';
+  if(partialChunks>0||emptyGlossaryChunks>0||hasMissingStages){
+    result.analysisMeta={
+      completeness:result.completeness,
+      droppedTerms,
+      keptTerms:result.terms.length,
+      reasons:[...droppedReasons],
+      emptyGlossaryChunks,
+      totalChunks:groups.length,
+      ...(hasMissingStages?{
+        missingStages:{
+          diagnostic:missingDiagnosticChunks,
+          practice:missingPracticeChunks,
+          reasons:[...stageValidationReasons],
+        },
+      }:{}),
+    };
+  }
   return result;
 }
 
@@ -552,8 +607,35 @@ export function applyMaterialAnalysis(course,material,result){
   }
 
   course.objectives=[...new Set([...(course.objectives||[]),...(result.objectives||[])])];
+  const droppedTerms=result?.analysisMeta?.droppedTerms??0;
+  const missing=result?.analysisMeta?.missingStages;
+  const hasMissingStages=Boolean((missing?.diagnostic??0)>0||(missing?.practice??0)>0);
+  const isPartial=result?.completeness==='partial'||droppedTerms>0||hasMissingStages;
+  material.analysisStatus=isPartial?'partial':'complete';
+  if(droppedTerms>0){
+    material.analysisNote={
+      droppedTerms,
+      keptTerms:result.analysisMeta?.keptTerms??(result.terms?.length??0),
+      reasons:[...(result.analysisMeta?.reasons??[])],
+    };
+  }else{
+    delete material.analysisNote;
+  }
+  if(hasMissingStages){
+    material.missingStages={
+      diagnostic:(missing.diagnostic??0)>0,
+      practice:(missing.practice??0)>0,
+      diagnosticChunks:missing.diagnostic??0,
+      practiceChunks:missing.practice??0,
+      totalChunks:result.analysisMeta?.totalChunks??(result.sections?.length||1),
+      ...(missing.reasons?.length?{reasons:[...missing.reasons]}:{}),
+    };
+  }else{
+    delete material.missingStages;
+  }
+  material.glossaryEmpty=(result.terms?.length??0)===0;
   material.processed=true;
-  delete material.analysisCache;
+  if(!hasMissingStages)delete material.analysisCache;
   return course;
 }
 

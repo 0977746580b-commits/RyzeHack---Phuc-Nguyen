@@ -56,12 +56,15 @@ const count=value=>typeof value==='number'
   :(/^\d{1,15}$/.test(value??'')?Number(value):undefined);
 const tokenCount=value=>Number.isInteger(value)&&value>=0&&value<=10_000_000?value:undefined;
 
-function safeValidationCode(outputKind,code){
+export function safeValidationCode(outputKind,code){
   if(typeof code!=='string')return undefined;
   if(outputKind==='json')return code==='invalid_json'?code:undefined;
   if(outputKind==='schema')return schemaCodePattern.test(code)?code:undefined;
   if(outputKind==='validation')return validationCodes.has(code)?code:undefined;
   return undefined;
+}
+export function safeProviderErrorCode(code){
+  return typeof code==='string'&&errorCodes.has(code)?code:undefined;
 }
 
 function sanitizeRateLimit(headers,explicit){
