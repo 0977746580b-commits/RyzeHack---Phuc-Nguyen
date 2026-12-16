@@ -1,5 +1,6 @@
 import { reqSchema, studyFormat, studyInstructions, validateStudyOutput } from './study-contract.js';
-import { withLookupSource } from './glossary-contract.js';
+import { lookupProviderInput, withLookupSource } from './glossary-contract.js';
+import { safeProviderErrorCode, safeValidationCode } from './study-diagnostics.js';
 import {
   assessPace,
   assessTokenBudget,
@@ -17,7 +18,7 @@ const outputCaps={analyze:16000,analyze_core:6000,analyze_practice:8000,question
 // Groq free tier enforces an 8,000 TPM ceiling on gpt-oss-120b; keep output caps and reasoning effort within it.
 const groqOutputCaps={analyze:4200,analyze_core:2600,analyze_practice:3000,questions:3000,feedback:1200,lookup:1100,vocabulary:650};
 const gptOssModelPattern=/^openai\/gpt-oss-/i;
-const groqReasoningOps=new Set(['analyze','analyze_core','analyze_practice','questions']);
+const groqReasoningOps=new Set(['analyze','analyze_core','analyze_practice','questions','lookup']);
 const openAIBase='https://api.openai.com/v1';
 const groqBase='https://api.groq.com/openai/v1';
 const defaultOpenAIModel='gpt-4.1-mini';
@@ -32,6 +33,17 @@ function studyProvider(env){
 }
 const stopped=cause=>cause?.name==='TimeoutError'||cause?.name==='AbortError';
 const isPayloadOrContextLimitError=providerError=>providerError?.code==='context_length_exceeded'||providerError?.code==='request_too_large';
+const modelOrAccessErrorCodes=new Set(['invalid_api_key','invalid_model','model_not_found','model_decommissioned','model_permission_denied']);
+const modelOrAccessErrorTypes=new Set(['authentication_error','permission_error']);
+function providerHttpErrorMessage(status,providerError){
+  const code=providerError?.code,type=providerError?.type;
+  if(code==='json_validate_failed')return 'The AI provider returned invalidly structured output for this request. Try again.';
+  if(isPayloadOrContextLimitError(providerError)||status===413)return 'This request exceeds the AI provider size limit. Try again with a shorter excerpt.';
+  if(code==='insufficient_quota'||type==='insufficient_quota')return 'Live AI API quota is unavailable. Check API billing or try a sample course.';
+  if(modelOrAccessErrorCodes.has(code)||modelOrAccessErrorTypes.has(type))return 'Live AI credentials or model access are unavailable. Check the server configuration or try a sample course.';
+  if(status>=500||code==='server_error'||code==='internal_server_error'||code==='service_unavailable'||type==='server_error'||type==='internal_server_error')return 'The AI provider encountered a temporary error. Try again in a moment.';
+  return 'The AI provider could not complete this request. Try again.';
+}
 const isRateLimitError=(status,providerError)=>!isPayloadOrContextLimitError(providerError)&&(
   status===429&&providerError?.code!=='insufficient_quota'
   ||status===413&&(
@@ -130,8 +142,7 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
     if(window.n>=10 || windows.size>=500 && !windows.has(ip)) return error(429,'Too many study requests. Wait a minute, then try again.');
     windows.set(ip,window); window.n++;
     try {
-      const {segmentId:_segment,sourceRef:_ref,...lookupInput}=input;
-      const providerInput=input.operation==='lookup'?lookupInput:input;
+      const providerInput=input.operation==='lookup'?lookupProviderInput(input):input;
       const format=studyFormat(input);
       const {strict:_strict,...groqFormat}=format;
       const maxOutputTokens=providerConfig.groq?groqOutputCaps[input.operation]:outputCaps[input.operation];
@@ -246,10 +257,12 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
           errorType:provider?.error?.type,
         });
       }
-      if(quota) return error(503,'Live AI API quota is unavailable. Check API billing or try a sample course.','provider_quota',paceHeaders);
-      if(rateLimited) return error(429,'The AI provider is busy. Wait a moment and retry.','provider_rate_limit',paceHeaders);
-      if([401,403,404].includes(response.status)) return error(503,'Live AI credentials or model access are unavailable. Check the server configuration or try a sample course.','provider_access',paceHeaders);
-      if(!response.ok) return error(502,'Live AI could not complete this request. Check the server configuration or try again.','provider_http',paceHeaders);
+      const providerErrorCode=safeProviderErrorCode(provider?.error?.code);
+      const httpHeaders=providerErrorCode?{...paceHeaders,'x-study-provider-error':providerErrorCode}:paceHeaders;
+      if(quota) return error(503,'Live AI API quota is unavailable. Check API billing or try a sample course.','provider_quota',httpHeaders);
+      if(rateLimited) return error(429,'The AI provider is busy. Wait a moment and retry.','provider_rate_limit',httpHeaders);
+      if([401,403,404].includes(response.status)) return error(503,'Live AI credentials or model access are unavailable. Check the server configuration or try a sample course.','provider_access',httpHeaders);
+      if(!response.ok) return error(502,providerHttpErrorMessage(response.status,provider?.error),'provider_http',httpHeaders);
       const parts=Array.isArray(provider?.output)?provider.output.flatMap(item=>item?.type==='message'&&Array.isArray(item.content)?item.content:[]):[];
       if(parts.some(b=>b?.type==='refusal')||provider?.incomplete_details?.reason==='content_filter'){
         reportStudyFailure({
@@ -314,12 +327,19 @@ export function createStudyHandler(env=process.env, send=globalThis.fetch, {onGr
             :{ruleId:'lookup_output_json',field:'response',category:'output_json'});
           reportLookupRejection(diagnostic);
         }
-        if(output.kind==='json')return error(502,'The AI returned unreadable study material. Try again.','output_json',paceHeaders);
-        if(output.kind==='schema')return error(502,'The AI returned material in an unexpected format. Try again.','output_schema',paceHeaders);
-        return error(502,'The AI returned incomplete, out-of-scope, or ungrounded study material. Try again with a shorter excerpt.','output_validation',paceHeaders);
+        const validationCode=safeValidationCode(output.kind,output.code);
+        const failHeaders=validationCode?{...paceHeaders,'x-study-validation-code':validationCode}:paceHeaders;
+        if(output.kind==='json')return error(502,'The AI returned unreadable study material. Try again.','output_json',failHeaders);
+        if(output.kind==='schema')return error(502,'The AI returned material in an unexpected format. Try again.','output_schema',failHeaders);
+        return error(502,'The AI returned incomplete, out-of-scope, or ungrounded study material. Try again with a shorter excerpt.','output_validation',failHeaders);
       }
       const result=input.operation==='lookup'?withLookupSource(output.data,input):output.data;
-      const headers={'content-type':'application/json','cache-control':'no-store',...paceHeaders};
+      const headers={
+        'content-type':'application/json',
+        'cache-control':'no-store',
+        ...paceHeaders,
+        ...(output.completeness?{'x-study-completeness':output.completeness}:{}),
+      };
       return new Response(JSON.stringify(result),{headers});
     } catch (cause) {
       if(stopped(cause))return error(504,'The AI request timed out. Try again.','provider_timeout');

@@ -127,6 +127,46 @@ function findFirstNormMatch(original,norm,normQuery){
   return null;
 }
 
+function collectNormMatches(original,norm,normQuery,selectedOffset){
+  const matches=[],seenOffsets=new Set();
+  if(!normQuery||normQuery.includes('\n\n'))return matches;
+  let pos=0;
+  while((pos=norm.text.indexOf(normQuery,pos))>=0){
+    const end=pos+normQuery.length;
+    if(isTokenBoundary(norm,pos)&&isTokenBoundary(norm,end)){
+      const offset=norm.starts[pos],origEnd=norm.ends[end-1];
+      const isSelected=selectedOffset!==undefined&&offset===selectedOffset;
+      if((isSelected||!hasTechnicalCollision(norm,pos,end,normQuery))&&!seenOffsets.has(offset)){
+        seenOffsets.add(offset);
+        matches.push({offset,term:original.slice(offset,origEnd)});
+      }
+    }
+    pos+=1;
+  }
+  return matches;
+}
+
+export function findLookupOccurrences(original,query,selectedOffset){
+  const requested=typeof query==='string'?query.trim():'';
+  if(!requested||typeof original!=='string'||!original)return [];
+  const norm=normalizeWithOffsets(original);
+  const fullQuery=normalizeLookupText(requested);
+  let matches=collectNormMatches(original,norm,fullQuery,selectedOffset);
+  if(!matches.length){
+    const stripped=trimEdgePunctuation(requested);
+    if(stripped&&stripped!==requested&&/[\p{L}\p{N}]/u.test(stripped)){
+      matches=collectNormMatches(original,norm,normalizeLookupText(stripped),selectedOffset);
+    }
+  }
+  if(Number.isInteger(selectedOffset)&&selectedOffset>=0&&selectedOffset<original.length&&!matches.some(m=>m.offset===selectedOffset)){
+    const slice=original.slice(selectedOffset,selectedOffset+requested.length);
+    if(slice===requested){
+      matches=[...matches,{offset:selectedOffset,term:slice}].sort((a,b)=>a.offset-b.offset);
+    }
+  }
+  return matches;
+}
+
 export function findLookupMatch(original,query,selectedOffset){
   const requested=typeof query==='string'?query.trim():'';
   if(!requested||typeof original!=='string'||!original)return null;

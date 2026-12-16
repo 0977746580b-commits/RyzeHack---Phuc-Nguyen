@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import {glossaryInstructions,lookupInstructions,glossaryRequests,glossarySchemas,inspectGlossary} from './glossary-contract.js';
+export {buildLookupOccurrenceAnchor,lookupProviderInput} from './glossary-contract.js';
+import { findLookupMatch, normalizeLookupText } from '../shared/glossary-text.js';
 
 const text = z.string();
 const mode = z.enum(['diagnostic','terminology','reading','instructions','independent','review','transfer']);
@@ -97,12 +99,14 @@ const transferPlan = {
   reading:'Include a new passage and test evidence interpretation.',
   instructions:'Include new academic directions and test what following them requires.'
 };
-const corePlan = `Translate all source entries in order (one translations entry each): concise preferred title, full accurate translation, and uncertainty ("" when confident). Extract 1–3 concise preferred objectives and 1–3 main concepts (title = preferredTitle, targetTitle in target, 1–2 sentence preferred definition). Extract 1–8 key terms: original must be a verbatim substring at that ref; preferred translation and concise definition; short target example. Use short IDs (c1, t1) consistently; use [] for unknown prerequisites.`;
+const corePlanHeader = `Translate every source entry in order (one translations entry per source item, matching source.length): short preferred title (<80 chars, non-empty on each), full accurate translation, and uncertainty ("" when confident). Extract 1–3 concise preferred objectives and 1–3 main concepts (title = preferredTitle, targetTitle in target, 1–2 sentence preferred definition).`;
+const corePlan = `${corePlanHeader} Extract 1–8 key terms: original must be a verbatim substring at that ref; preferred translation and concise definition; short target example. Use short IDs (c1, t1) consistently; use [] for unknown prerequisites.`;
+const analyzeCorePlan = `${corePlanHeader} Extract 0–8 key terms (return [] if no clear term is verbatim in the source; never paraphrase or invent one): original must be a verbatim substring at that ref; preferred translation and concise definition; short target example. Use short IDs (c1, t1) consistently; use [] for unknown prerequisites.`;
 export function studyInstructions(input) {
   if(input.operation==='lookup')return lookupInstructions(input.subject);
   if(Object.hasOwn(glossaryInstructions,input.operation))return glossaryInstructions[input.operation];
   if(input.operation==='feedback')return `${common}\nEvaluate only this answer using the passage (if given), source, expected answer, and criteria. Accept equivalent wording, not keyword overlap alone. If responseLanguage is supplied, a wrong language is incorrect even if the idea is right; use uncertain when language or evidence is unclear. Use correct only when all essential criteria are met; incorrect for a clear misconception or missing requirement; uncertain if ambiguous. Write explanation in preferred only, naming the strength/gap and one concrete next step; do not infer proficiency.`;
-  if(input.operation==='analyze_core')return `${common}\n${corePlan}`;
+  if(input.operation==='analyze_core')return `${common}\n${analyzeCorePlan}`;
   if(input.operation==='analyze_practice')return `${common}\nGenerate 5 target-language practice items covering all 5 modes: terminology (target-terminology), reading (target-comprehension, short passage and translatedPassage), instructions (target-comprehension), independent (target-application), and review (null). Distribute across supplied concepts using only each concept's sourceRefs when given. Never use mode transfer or evidenceType independent-transfer, and omit transferMode and rubric. Do not copy or lightly rephrase avoid items.\n${languages}\n${itemRules}`;
   if(input.operation==='analyze')return `${common}\n${corePlan}\n${diagnostic} Also add 1 item each for terminology (target-terminology), reading and instructions (target-comprehension), independent (target-application), and review (null) for 10 items total, using extracted concepts and refs. Never use mode transfer or evidenceType independent-transfer, and omit transferMode and rubric.\n${languages}\n${itemRules}`;
   const firstConcept = 'Use the first input concept ID for every item.';
@@ -185,7 +189,8 @@ function inspectQuestions(questions,input,refs,termIds,conceptIds) {
 function inspectCore(output,input,refs,termIds,conceptIds) {
   if(output.translations.length!==input.source.length||output.translations.some(t=>!filled(t.title,200)||!filled(t.translation,15000)||t.uncertainty.length>500))return invalid('translation_coverage','translations');
   if(output.translations.some(t=>[t.title,t.translation,t.uncertainty].some(v=>wrongScript(v,input.preferred,input.target))))return invalid('wrong_translation_language','translations');
-  if(!output.terms.length||output.terms.length>12||termIds.size!==output.terms.length)return invalid('invalid_glossary_size','terms');
+  const requireTerms=input.operation!=='analyze_core';
+  if((requireTerms&&!output.terms.length)||output.terms.length>12||termIds.size!==output.terms.length)return invalid('invalid_glossary_size','terms');
   for(const [i,t] of output.terms.entries()){
     if(!filled(t.id,80)||!filled(t.original,250)||!filled(t.translation,450)||!filled(t.definition)||!filled(t.example))return invalid('invalid_term',`terms.${i}`);
     if(!input.source.some(s=>s.ref===t.ref&&s.original.includes(t.original)))return invalid('ungrounded_term',`terms.${i}.original`);
@@ -277,6 +282,157 @@ function normalizeNonTransferChoiceMetadata(data,input){
   return changed?{...data,questions}:data;
 }
 
+const dedupe=list=>[...new Set(list)];
+const sameText=(a,b)=>norm(a)===norm(b)||normalizeLookupText(a)===normalizeLookupText(b);
+
+function normalizeGroundedTerms(terms,source){
+  if(!Array.isArray(terms)||!Array.isArray(source))return terms;
+  const refs=new Set(source.map(s=>s.ref));
+  let changed=false;
+  const next=terms.map(t=>{
+    if(!refs.has(t.ref))return t;
+    if(source.some(s=>s.ref===t.ref&&s.original.includes(t.original)))return t;
+    for(const s of source){
+      if(s.ref!==t.ref)continue;
+      const hit=findLookupMatch(s.original,t.original);
+      if(hit){changed=true;return {...t,original:hit.term};}
+    }
+    const matches=[];
+    for(const s of source){
+      if(s.original.includes(t.original))matches.push({ref:s.ref,original:t.original});
+      else{
+        const hit=findLookupMatch(s.original,t.original);
+        if(hit)matches.push({ref:s.ref,original:hit.term});
+      }
+    }
+    const matchingRefs=new Set(matches.map(m=>m.ref));
+    if(matchingRefs.size===1&&matches.every(m=>m.original===matches[0].original)){
+      changed=true;
+      return {...t,ref:matches[0].ref,original:matches[0].original};
+    }
+    return t;
+  });
+  return changed?next:terms;
+}
+
+function normalizeConcepts(concepts){
+  if(!Array.isArray(concepts))return concepts;
+  let changed=false;
+  const next=concepts.map(c=>{
+    const sourceRefs=dedupe(c.sourceRefs);
+    const termIds=dedupe(c.termIds);
+    const prerequisiteIds=dedupe(c.prerequisiteIds);
+    const title=c.title!==c.preferredTitle&&sameText(c.title,c.preferredTitle)?c.preferredTitle:c.title;
+    if(sourceRefs.length===c.sourceRefs.length&&termIds.length===c.termIds.length&&prerequisiteIds.length===c.prerequisiteIds.length&&title===c.title)return c;
+    changed=true;
+    return {...c,title,sourceRefs,termIds,prerequisiteIds};
+  });
+  return changed?next:concepts;
+}
+
+function normalizeQuestions(questions,validTermIds){
+  if(!Array.isArray(questions))return questions;
+  let changed=false;
+  const next=questions.map(q=>{
+    let patch=null;
+    const set=(k,v)=>{if(!patch)patch={...q};patch[k]=v;changed=true;};
+    if(q.passage&&!q.passage.trim())set('passage','');
+    if(q.translatedPassage&&!q.translatedPassage.trim())set('translatedPassage','');
+    const termIds=dedupe(q.termIds);
+    if(termIds.length!==q.termIds.length)set('termIds',termIds);
+    const activeTermIds=patch?patch.termIds:q.termIds;
+    const preferred=q.evidenceType==='preferred-concept';
+    if(preferred){
+      if(q.assessedTermIds.length>0&&q.assessedTermIds.length<=2&&distinct(q.assessedTermIds)&&q.assessedTermIds.every(v=>activeTermIds.includes(v))){
+        set('assessedTermIds',[]);
+      }
+      if(q.prompt!==q.translatedPrompt&&sameText(q.prompt,q.translatedPrompt))set('translatedPrompt',q.prompt);
+      const passage=(patch?patch.passage:q.passage),translatedPassage=(patch?patch.translatedPassage:q.translatedPassage);
+      if(passage!==translatedPassage&&sameText(passage,translatedPassage))set('translatedPassage',passage);
+      if(q.options.length===q.translatedOptions.length){
+        const mirrored=q.translatedOptions.map((v,i)=>v!==q.options[i]&&sameText(v,q.options[i])?q.options[i]:v);
+        if(mirrored.some((v,i)=>v!==q.translatedOptions[i]))set('translatedOptions',mirrored);
+      }
+    }else if(q.assessedTermIds.length>0&&q.assessedTermIds.length<=2&&distinct(q.assessedTermIds)&&q.assessedTermIds.every(v=>validTermIds.has(v))&&activeTermIds.every(v=>validTermIds.has(v))){
+      const merged=dedupe([...activeTermIds,...q.assessedTermIds]);
+      if(merged.length!==activeTermIds.length&&merged.length<=20)set('termIds',merged);
+    }
+    return patch??q;
+  });
+  return changed?next:questions;
+}
+
+function clipText(text,max){
+  const s=text.trim();
+  if(s.length<=max)return s;
+  let end=max;
+  while(end>0&&(/\p{M}/u.test(s[end]??'')||/[\uDC00-\uDFFF]/u.test(s[end]??'')))end--;
+  if(end>0&&/[\uD800-\uDBFF]/u.test(s[end-1]))end--;
+  const space=s.lastIndexOf(' ',end);
+  if(space>=Math.floor(max*0.6))return s.slice(0,space).trimEnd();
+  return s.slice(0,end).trimEnd();
+}
+
+function normalizeTranslations(translations,source){
+  if(!Array.isArray(translations)||!Array.isArray(source)||translations.length!==source.length)return translations;
+  let changed=false;
+  const next=translations.map(t=>{
+    const title=t.title.trim()&&t.title.length>200?clipText(t.title,200):t.title;
+    const uncertainty=t.uncertainty.length>500?clipText(t.uncertainty,500):t.uncertainty;
+    if(title!==t.title||uncertainty!==t.uncertainty)changed=true;
+    return title===t.title&&uncertainty===t.uncertainty?t:{...t,title,uncertainty};
+  });
+  return changed?next:translations;
+}
+
+function normalizeStudyOutput(data,input){
+  let normalized=normalizeNonTransferChoiceMetadata(data,input);
+  if(!['analyze','analyze_core','analyze_practice','questions'].includes(input.operation))return normalized;
+  const terms=normalized.terms?normalizeGroundedTerms(normalized.terms,input.source):normalized.terms;
+  const concepts=normalized.concepts?normalizeConcepts(normalized.concepts):normalized.concepts;
+  const translations=normalized.translations?normalizeTranslations(normalized.translations,input.source):normalized.translations;
+  const validTermIds=new Set((terms??input.terms??[]).map(t=>t.id));
+  const questions=normalized.questions?normalizeQuestions(normalized.questions,validTermIds):normalized.questions;
+  if(translations===normalized.translations&&terms===normalized.terms&&concepts===normalized.concepts&&questions===normalized.questions)return normalized;
+  return {...normalized,...(translations!==normalized.translations?{translations}:{}),...(terms!==normalized.terms?{terms}:{}),...(concepts!==normalized.concepts?{concepts}:{}),...(questions!==normalized.questions?{questions}:{})};
+}
+
+function degradeCoreTerms(data,input){
+  if(!Array.isArray(data.terms)||data.terms.length>12)return {data,degradation:null};
+  const keptTerms=[];
+  const discarded=[];
+  const seenIds=new Set();
+  for(const t of data.terms){
+    let reason=null;
+    if(!filled(t.id,80)||!filled(t.original,250)||!filled(t.translation,450)||!filled(t.definition)||!filled(t.example))reason='invalid_term';
+    else if(!input.source.some(s=>s.ref===t.ref&&s.original.includes(t.original)))reason='ungrounded_term';
+    else if([t.translation,t.definition].some(v=>wrongScript(v,input.preferred,input.target))||wrongScript(t.example,input.target,input.preferred))reason='wrong_term_language';
+    else if(seenIds.has(t.id))reason='invalid_term';
+    if(reason){
+      discarded.push({id:t.id,reason});
+    }else{
+      seenIds.add(t.id);
+      keptTerms.push(t);
+    }
+  }
+  if(!discarded.length)return {data,degradation:null};
+  const keptIds=new Set(keptTerms.map(t=>t.id));
+  const discardedIds=new Set(discarded.map(d=>d.id).filter(id=>typeof id==='string'&&id.trim().length>0&&!keptIds.has(id)));
+  const concepts=data.concepts.map(c=>{
+    const termIds=c.termIds.filter(tid=>!discardedIds.has(tid));
+    return termIds.length===c.termIds.length?c:{...c,termIds};
+  });
+  return {
+    data:{...data,terms:keptTerms,concepts},
+    degradation:{
+      status:'partial',
+      keptTerms:keptTerms.length,
+      discardedTerms:discarded.length,
+      reasons:[...new Set(discarded.map(d=>d.reason))],
+    },
+  };
+}
+
 export function validateStudyOutput(raw,input){
   let value;
   try{value=JSON.parse(raw);}catch{return {ok:false,kind:'json',code:'invalid_json',path:''};}
@@ -286,6 +442,14 @@ export function validateStudyOutput(raw,input){
     const issue=parsed.error.issues[0];
     return {ok:false,kind:'schema',code:issue.code,path:issue.path.join('.')};
   }
-  const data=normalizeNonTransferChoiceMetadata(parsed.data,input);
+  const data=normalizeStudyOutput(parsed.data,input);
+  if(input.operation==='analyze_core'){
+    const degraded=degradeCoreTerms(data,input);
+    const problem=inspect(degraded.data,input);
+    if(problem)return problem;
+    const completeness=degraded.degradation?'partial':'complete';
+    const resultData={...degraded.data,completeness,...(degraded.degradation?{degradation:degraded.degradation}:{})};
+    return {ok:true,data:resultData,completeness,...(degraded.degradation?{degradation:degraded.degradation}:{})};
+  }
   return inspect(data,input)??{ok:true,data};
 }

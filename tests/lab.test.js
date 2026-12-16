@@ -16,7 +16,7 @@ import {
   setLabStage,
   stageForMode,
 } from '../src/lab-state.js';
-import { gapReason, learningExcerptSection, masteryMap, readinessView, transferConfig, transferSummary } from '../src/path-view.js';
+import { gapReason, hasMissingStages, learningExcerptSection, materialReadyNotice, materialStatusLabel, masteryMap, missingStageList, readinessView, transferConfig, transferSummary } from '../src/path-view.js';
 import { demoCourses } from '../src/demo.js';
 import { conceptMap } from '../src/mastery.js';
 
@@ -43,6 +43,21 @@ test('Learn uses exact excerpt provenance when page labels collide, and preserve
   assert.equal(learningExcerptSection(course, { ...row, sourceExcerpt: { sectionId: 'second' } }), second);
   assert.equal(learningExcerptSection(course, { ...row, sourceExcerpt: { sectionId: 'missing' } }), undefined);
   assert.equal(learningExcerptSection(course, row), first);
+});
+
+test('partial material status explains unavailable assessment stages without implying mastery', () => {
+  const material = {
+    processed: true,
+    analysisStatus: 'partial',
+    glossaryEmpty: false,
+    missingStages: { diagnostic: true, practice: false, diagnosticChunks: 1, practiceChunks: 0 },
+  };
+  assert.equal(hasMissingStages(material), true);
+  assert.deepEqual(missingStageList(material), ['diagnostic']);
+  assert.match(materialStatusLabel({ sample: false }, material), /diagnostic unavailable/);
+  assert.match(materialReadyNotice(material), /Diagnostic assessment is unavailable/);
+  assert.doesNotMatch(materialReadyNotice(material), /mastery|score|complete/i);
+  assert.equal(hasMissingStages({ processed: true, analysisStatus: 'complete' }), false);
 });
 
 test('view normalization and mode-to-stage mapping route cleanly into the three-stage Learning Lab', () => {

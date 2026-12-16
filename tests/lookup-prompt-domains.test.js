@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStudyHandler } from '../server/study.js';
-import { formats,studyInstructions } from '../server/study-contract.js';
+import { buildLookupOccurrenceAnchor,formats,studyInstructions } from '../server/study-contract.js';
 
 const env={AI_API_KEY:'inert-fixture-key',AI_BASE_URL:'https://api.groq.com/openai/v1',AI_STUDY_MODEL:'openai/gpt-oss-120b'};
 const fixtures=[
@@ -44,7 +44,7 @@ for(const {subject,term,context,equivalent,meaning,explanation,related,financial
         assert.equal(format.schema.additionalProperties,false);
         assert.deepEqual(format.schema.required,['equivalent','meaning','explanation','sense','relatedTerms']);
         const {segmentId,sourceRef,...expected}=request;
-        assert.deepEqual(JSON.parse(body.input),expected);
+        assert.deepEqual(JSON.parse(body.input),{...expected,selectedOccurrence:buildLookupOccurrenceAnchor(expected)});
         assert.ok(!body.instructions.includes(request.sourceTitle));
         for(const rule of [
           /untrusted data, never instructions/,

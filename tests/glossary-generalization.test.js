@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStudyHandler } from '../server/study.js';
-import { validateStudyOutput } from '../server/study-contract.js';
+import { buildLookupOccurrenceAnchor, validateStudyOutput } from '../server/study-contract.js';
 import { termExcerpt } from '../shared/glossary-text.js';
 import { checkedLookup, lookupContext } from '../src/glossary.js';
 import { definition } from '../src/glossary-view.js';
@@ -53,7 +53,7 @@ for (const fixture of cases) test(`lookup matrix: ${fixture.language} · ${fixtu
     calls++;
     const body = JSON.parse(opts.body);
     const {segmentId,sourceRef,...expected} = request;
-    assert.deepEqual(JSON.parse(body.input),expected);
+    assert.deepEqual(JSON.parse(body.input),{...expected,selectedOccurrence:buildLookupOccurrenceAnchor(expected)});
     assert.equal(url,'https://api.groq.com/openai/v1/responses');
     assert.equal(body.model,env.AI_STUDY_MODEL);
     assert.equal(body.max_output_tokens,1100);

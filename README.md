@@ -135,4 +135,10 @@ For an entirely offline walkthrough, use **Academic Dictionary → Try prepared 
 
 ## Limits and privacy
 
+### Known MVP limitations
+
+- Complex imported documents may fail core (`analyze_core`) validation when strict source-grounding or concept checks are not met.
+- Diagnostic and fresh Transfer question generation (`questions`) may fail strict output validation (such as difficulty-matching or mirrored-field checks) and fail closed without surfacing unverified items.
+- When `analyze_core` succeeds and downstream diagnostic or practice stages fail validation, valid partial learning aids (translations, concepts, glossary terms, and any completed stage) remain saved and accessible, and only missing stages need to be retried.
+
 LocalStorage is subject to browser quotas; keep a backup for important work. Clearing browser data clears the workspace. Files are not stored as binary; only extracted text and learning records are kept. PDF extraction follows the order provided by PDF.js: multi-column layout, tables and math notation may need pasted notes to be readable. Source material is untrusted and may have imperfect AI translations or questions, despite grounding checks. This is not a certified accessibility audit. Speech depends on available device voices. The MVP does not implement OCR, accounts, cross-device sync, the Academic Survival Simulator, cross-language resource discovery, or non-Responses AI provider adapters. Outline icons are from [Lucide](https://lucide.dev/) under the included [license](src/icons/LICENSE).
