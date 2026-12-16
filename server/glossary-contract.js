@@ -126,6 +126,25 @@ export function inspectGlossary(output,input,wrongScript){
   }
 }
 
+export function normalizeLookupRelatedTerms(data,input){
+  if(!data||!Array.isArray(data.relatedTerms))return data;
+  const seen=new Set();
+  const targetKey=glossaryKey(input.term);
+  const kept=[];
+  for(const rawTerm of data.relatedTerms){
+    if(typeof rawTerm!=='string')continue;
+    if(!rawTerm.trim()||rawTerm!==rawTerm.trim()||rawTerm.length>120)continue;
+    const key=glossaryKey(rawTerm);
+    if(!key||key===targetKey||seen.has(key))continue;
+    if(!input.context.includes(rawTerm))continue;
+    seen.add(key);
+    kept.push(rawTerm);
+    if(kept.length>=4)break;
+  }
+  if(kept.length===data.relatedTerms.length&&kept.every((v,i)=>v===data.relatedTerms[i]))return data;
+  return {...data,relatedTerms:kept};
+}
+
 export function withLookupSource(data,input){
   const {term,target:originalLanguage,context:originalContext,segmentId,sourceRef}=input;
   return {...data,term,originalLanguage,originalContext,segmentId,sourceRef};

@@ -1,6 +1,15 @@
-# AcadeLingo
+# acadelingo
 
-**Learn beyond language barriers.** Learn the subject. Bridge the language. Study independently. AcadeLingo is an Accessible Education hackathon MVP for studying academic material in a new language without assuming that a language barrier is a knowledge gap.
+**Learn beyond language barriers.** Learn the subject. Bridge the language. Study independently. acadelingo is an accessible education MVP for studying academic material in a new language without assuming that a language barrier is a knowledge gap.
+
+## Core MVP features
+
+- **Complete offline sample courses**: two original courses (*Economics of Everyday Choices*, English → Japanese; *Psychology of Learning and Memory*, English → French) that run with zero API key or network calls.
+- **Dual Mastery & Adaptive Fading**: tracks Concept Mastery (preferred language) separately from Language Mastery (target language), fading inline term glosses only after unassisted target-language evidence.
+- **Diagnose, Learn & Transfer**: structured three-stage **Learning Lab** workflow separating conceptual gaps from language barriers and checking independent transfer.
+- **Academic Dictionary**: personal glossary with offline flashcards, search and filters, links back to exact source paragraphs, and optional vocabulary practice.
+- **Contextual AI lookup**: consent-gated word or phrase explanation anchored to the selected paragraph in the Course reader.
+- **Experimental AI-generated learning aids (Beta)**: consent-gated translation, concept, glossary, and fresh question generation from uploaded `.txt`, text-based `.pdf`, or pasted notes, with partial-stage preservation and retry/recovery options.
 
 ## Run locally on Windows
 
@@ -31,19 +40,19 @@ npm run preview
 ## Try the Guided Demo
 
 1. Click **Try the Guided Demo** from the Overview hero (or **Sample courses → Try the Guided Demo**). It opens the original **Economics of Everyday Choices** sample (English → Japanese) with zero fabricated progress or prefilled answers, alongside a 5-stage guide and a separate collapsible **Illustrative walkthrough** example.
-2. **Stage 1 — Dual Mastery assessment:** In **Diagnostic Lab**, assess **Opportunity cost** in two rounds. For a deliberate Language Gap walkthrough, answer the English application questions correctly and miss the unassisted Japanese questions in both rounds. Try **Show key terms** on a separate target-language question; that answer stays assisted. The result remains **Insufficient Evidence** until `n ≥ 2` distinct answers span multiple rounds.
-3. **Stage 2 — Provisional Language Gap & Stage 3 — Personalized Language Bridge:** Open **Learning Path** or follow **Language Bridge**. Review the Japanese terms in context, then use the practice button for fresh target-language work.
-4. **Stage 4 — Progressive Language Fading:** Open **Adaptive** in the reader. Once a specific directly assessed term (`assessedTermIds`) has enough unassisted, correct target-language answers across rounds, its inline gloss fades while unrelated contextual terms retain help. If you miss a relevant new question or request translation, support can return. You can switch back to **Full bilingual**, **Terminology**, or **On demand** at any point.
-5. **Stage 5 — Independent Transfer Test:** Open **Cross-Language Transfer Test → Concept application** (or **Academic reading** / **Academic instructions**). Answer the fresh Japanese scenarios without help. The report shows independent and assisted outcomes separately and compares same-difficulty application items when there is a matched baseline. Check **Progress** and refresh to confirm evidence persists in `localStorage`.
+2. **Stage 1 — Dual Mastery assessment:** In **Learning Lab → 1. Diagnose**, assess **Opportunity cost** in two rounds. For a deliberate Language Gap walkthrough, answer the English application questions correctly and miss the unassisted Japanese questions in both rounds. Try **Show key terms** on a separate target-language question; that answer stays assisted. The result remains **Insufficient Evidence** until `n ≥ 2` distinct answers span multiple rounds.
+3. **Stage 2 — Provisional Language Gap & Stage 3 — Personalized Language Bridge:** Continue to **2. Learn** (**Language Bridge**). Review the Japanese terms in context, then use the practice button for fresh target-language work.
+4. **Stage 4 — Progressive Language Fading:** Open **Adaptive** in the **Course reader**. Once a specific directly assessed term (`assessedTermIds`) has enough unassisted, correct target-language answers across rounds, its inline gloss fades while unrelated contextual terms retain help. If you miss a relevant new question or request translation, support can return. You can switch back to **Full bilingual**, **Terminology**, or **On demand** at any point.
+5. **Stage 5 — Independent Transfer Test:** Open **3. Transfer → Concept application** (or **Academic reading** / **Academic instructions**). Answer the fresh Japanese scenarios without help. The report shows independent and assisted outcomes separately and compares same-difficulty application items when there is a matched baseline. Check **Progress** (including the **Dual Mastery Map**) and refresh to confirm evidence persists in `localStorage`.
 6. Try **Psychology of Learning and Memory** for a second original reading and a different target language. For pairs without English, create a course with two independently selected languages; all navigation, controls, and status labels remain English.
 
 <details>
 <summary>Presenter walkthrough: answer positions for a fresh Economics sample</summary>
 
-1. Assess **Opportunity cost**. Pick **2, 3, 1, 2, 1**. On question 4, use **Show key terms**, then **Translate question**, before answering. Round 1 ends with **Insufficient Evidence**.
+1. In **1. Diagnose**, assess **Opportunity cost**. Pick **2, 3, 1, 2, 1**. On question 4, use **Show key terms**, then **Translate question**, before answering. Round 1 ends with **Insufficient Evidence**.
 2. Assess again. Pick **1, 2, 2, 2, 1** without help. This is a deliberate mismatch: four correct preferred-language answers and repeated target-language difficulty. The app recommends **Language Bridge**.
-3. Continue through **Language Bridge → Practice target-language terms**. Pick **2, 3, 1** without help. Return to the reader, choose a fresh **Concept application** transfer task, and pick **2, 3, 1** without help. The report shows independent application and both tracks demonstrated.
-4. Return to **Adaptive**. The automatic gloss for `機会費用` is gone. Then try **Academic reading** and deliberately miss the question to see that support can return.
+3. Continue through **2. Learn (Language Bridge) → Start recommended practice**. Pick **2, 3, 1** without help. Continue to **3. Transfer**, choose a fresh **Concept application** task, and pick **2, 3, 1** without help. The report shows independent application and both tracks demonstrated.
+4. Return to **Course reader** (**Adaptive**). The automatic gloss for `機会費用` is gone. Then try **Academic reading** and deliberately miss the question to see that support can return.
 
 These choices are only a presenter script. The sample itself starts empty and never fills in a response for the learner.
 </details>
@@ -58,7 +67,7 @@ Live AI needs a developer API key for the selected provider and available quota;
 | `AI_BASE_URL` | Primary local/hackathon setup in [`.env.example`](.env.example): `https://api.groq.com/openai/v1`. For OpenAI instead, set `https://api.openai.com/v1` (unset or blank keeps the existing OpenAI Responses API default). Use the base, not the full `/responses` URL. Only these two HTTPS bases are accepted. |
 | `AI_STUDY_MODEL` | Initial candidate model on Groq: `openai/gpt-oss-120b` (also used if `AI_BASE_URL` is Groq and `AI_STUDY_MODEL` is unset). For OpenAI, leave blank to use `gpt-4.1-mini` or set another OpenAI model with strict JSON Schema support. |
 
-**Primary local/hackathon setup (Groq):** keep `AI_BASE_URL=https://api.groq.com/openai/v1` and `AI_STUDY_MODEL=openai/gpt-oss-120b` from [`.env.example`](.env.example) and set `AI_API_KEY` to a Groq API key. **Switch to OpenAI (alternative):** set `AI_BASE_URL=https://api.openai.com/v1` (or omit it), remove or replace `AI_STUDY_MODEL` with an OpenAI model (blank defaults to `gpt-4.1-mini`), and set `AI_API_KEY` to an [OpenAI API key](https://platform.openai.com/api-keys). **No automatic fallback:** if Groq fails (rate limit, timeout, schema, or HTTP error), AcadeLingo returns an explicit error and never falls back to OpenAI automatically. Hosted production deployments keep their existing environment variables unless an operator chooses to configure them.
+**Primary local/hackathon setup (Groq):** keep `AI_BASE_URL=https://api.groq.com/openai/v1` and `AI_STUDY_MODEL=openai/gpt-oss-120b` from [`.env.example`](.env.example) and set `AI_API_KEY` to a Groq API key. **Switch to OpenAI (alternative):** set `AI_BASE_URL=https://api.openai.com/v1` (or omit it), remove or replace `AI_STUDY_MODEL` with an OpenAI model (blank defaults to `gpt-4.1-mini`), and set `AI_API_KEY` to an [OpenAI API key](https://platform.openai.com/api-keys). **No automatic fallback:** if Groq fails (rate limit, timeout, schema, or HTTP error), acadelingo returns an explicit error and never falls back to OpenAI automatically. Hosted production deployments keep their existing environment variables unless an operator chooses to configure them.
 
 The app confirms consent for each live operation before sending relevant excerpts and request context to `/api/study`. Both routes send the same operation-specific JSON Schema and enforce the same local schema, source, and study-rule checks. OpenAI additionally receives `store: false` and `text.format.strict: true`. Groq's [Responses beta guide](https://console.groq.com/docs/responses-api) does not document `strict` in this format and lists `store` as unsupported, so neither is sent to Groq. Its [strict Structured Outputs guide](https://console.groq.com/docs/structured-outputs) covers Chat Completions, not Responses. Both Groq and OpenAI Responses routes are tested with mocks, not live: nested schema support and available output budget on Groq can depend on the model (`openai/gpt-oss-120b` is the initial candidate), and omitting `store` is not a retention guarantee.
 
@@ -129,16 +138,17 @@ For an entirely offline walkthrough, use **Academic Dictionary → Try prepared 
 
 ## Verification
 
-- `npm test` runs cleanly on Node.js `>=22.12.0` with no extra flags (verified on Node `v26.5.0`) and covers metric separation, `n < 2` insufficiency, `assessedTermIds` vs. contextual `termIds`, legacy data migration, provisional routing (A–D, I), assistance and fading (E–G), transfer evidence and comparable baselines (H), persistence (J), and mocked AI provider contracts (K–L).
-- Browser checks cover the Guided Demo entry flow, the Economics walkthrough, all three transfer modes, an uncertain written response, the French Psychology course, reload persistence, and desktop (`1366px`) / mobile (`375px`) layouts with sample courses working without an API key.
-- Both the primary Groq local/hackathon route (`openai/gpt-oss-120b`) and the OpenAI Responses route (`gpt-4.1-mini`) are covered by mocked requests and responses. A real provider call requires `AI_API_KEY` and available API quota; live generation has not been verified locally or on Vercel.
+- `npm test` runs cleanly on Node.js `>=22.12.0` with no extra flags (verified at 208 tests across `tests/*.test.js` and `scripts/benchmark/benchmark.test.js`) and covers metric separation, `n < 2` insufficiency, `assessedTermIds` vs. contextual `termIds`, legacy data migration, provisional routing (A–D, I), assistance and fading (E–G), transfer evidence and comparable baselines (H), persistence (J), stage resilience, lookup/glossary grounding, and mocked AI provider contracts (K–L).
+- `npm run build` produces the self-contained Vite bundle with bundled variable fonts (`DM Sans` and `Fraunces` under OFL-1.1) and Lucide icons.
+- Offline and mocked-API browser checks cover the Guided Demo entry flow, the Economics and Psychology sample workflows, Diagnose / Learn / Transfer stages, Academic Dictionary and Contextual AI lookup, consent and retry/recovery states, reload persistence, and desktop / mobile (`375px`) layouts with zero console errors.
+- Both the primary Groq route (`openai/gpt-oss-120b`) and the OpenAI Responses route (`gpt-4.1-mini`) are covered by mocked tests. In controlled live Groq (`openai/gpt-oss-120b`) testing, contextual lookup succeeded (`200 OK` with grounded definitions and verbatim `relatedTerms`), while strict output validators fail closed when model output does not adhere to language or mirrored-field constraints.
 
 ## Limits and privacy
 
 ### Known MVP limitations
 
-- Complex imported documents may fail core (`analyze_core`) validation when strict source-grounding or concept checks are not met.
-- Diagnostic and fresh Transfer question generation (`questions`) may fail strict output validation (such as difficulty-matching or mirrored-field checks) and fail closed without surfacing unverified items.
-- When `analyze_core` succeeds and downstream diagnostic or practice stages fail validation, valid partial learning aids (translations, concepts, glossary terms, and any completed stage) remain saved and accessible, and only missing stages need to be retried.
+- Experimental AI-generated learning aids and fresh AI question generation are labeled **Beta** and may occasionally be incomplete or fail strict validation.
+- In live testing with Groq `openai/gpt-oss-120b`, `analyze_core` can fail closed (`wrong_translation_language`) if the model returns source-language text in a translation field, and fresh `transfer` question generation can fail closed (`preferred_fields_not_mirrored`) when preferred-language fields are not mirrored correctly.
+- When `analyze_core` succeeds and downstream diagnostic or practice stages fail validation, valid partial learning aids (translations, concepts, glossary terms, and any completed stage) remain saved and accessible; original source material stays intact and missing stages or failed runs can be retried, while offline sample courses remain available without AI.
 
 LocalStorage is subject to browser quotas; keep a backup for important work. Clearing browser data clears the workspace. Files are not stored as binary; only extracted text and learning records are kept. PDF extraction follows the order provided by PDF.js: multi-column layout, tables and math notation may need pasted notes to be readable. Source material is untrusted and may have imperfect AI translations or questions, despite grounding checks. This is not a certified accessibility audit. Speech depends on available device voices. The MVP does not implement OCR, accounts, cross-device sync, the Academic Survival Simulator, cross-language resource discovery, or non-Responses AI provider adapters. Outline icons are from [Lucide](https://lucide.dev/) under the included [license](src/icons/LICENSE).

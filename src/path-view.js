@@ -8,7 +8,7 @@ const evidenceLabel=m=>`${m.correct}/${m.total} unassisted correct across ${m.se
 const track=m=>`<strong>${m.status}</strong><small>${evidenceLabel(m)}</small>`;
 const scope = row => `data-id="${e(row.id)}"`;
 
-export const hasMissingStages=m=>Boolean(m?.missingStages?.diagnostic||m?.missingStages?.practice);
+export const hasMissingStages=m=>Boolean(m?.missingStages?.diagnostic||m?.missingStages?.practice||m?.incompletePractice);
 export function missingStageList(m){
   const missing=[];
   if(m?.missingStages?.diagnostic)missing.push('diagnostic');
@@ -20,9 +20,11 @@ export function materialStatusLabel(c,m){
   if(!m.processed)return 'Original only';
   const missing=missingStageList(m);
   const dropped=m.analysisNote?.droppedTerms||0;
-  if(m.analysisStatus==='partial'||missing.length){
+  const incompletePractice=Boolean(m.incompletePractice);
+  if(m.analysisStatus==='partial'||missing.length||incompletePractice){
     const details=[];
     if(missing.length)details.push(`${missing.join(' and ')} unavailable`);
+    if(incompletePractice)details.push('incomplete practice');
     if(dropped)details.push(`${dropped} unverified ${dropped===1?'term':'terms'} omitted`);
     return details.length?`Partial AI learning aids (${details.join('; ')})`:'Partial AI learning aids';
   }
@@ -30,13 +32,22 @@ export function materialStatusLabel(c,m){
 }
 export function materialReadyNotice(m){
   const missing=missingStageList(m);
+  const incompletePractice=Boolean(m.incompletePractice);
   if(missing.length){
     const readyParts=['translations','concepts'];
     if(!m.glossaryEmpty)readyParts.push('terms');
     if(!m.missingStages?.diagnostic)readyParts.push('diagnostic questions');
-    if(!m.missingStages?.practice)readyParts.push('practice questions');
+    if(!m.missingStages?.practice)readyParts.push(incompletePractice?'partial practice questions':'practice questions');
     const omitted=m.analysisNote?.droppedTerms?' Unverified glossary terms were omitted.':'';
-    return `Partial learning aids are ready (${readyParts.join(', ')} saved). ${missing.length===2?'Diagnostic and practice assessments are':missing[0]==='diagnostic'?'Diagnostic assessment is':'Practice generation is'} unavailable after output validation failed.${omitted}`;
+    const partialPracticeNote=incompletePractice&&!m.missingStages?.practice?' Targeted review practice was omitted after validation failed.':'';
+    return `Partial learning aids are ready (${readyParts.join(', ')} saved). ${missing.length===2?'Diagnostic and practice assessments are':missing[0]==='diagnostic'?'Diagnostic assessment is':'Practice generation is'} unavailable after output validation failed.${partialPracticeNote}${omitted}`;
+  }
+  if(incompletePractice){
+    const readyParts=['translations','concepts'];
+    if(!m.glossaryEmpty)readyParts.push('terms');
+    readyParts.push('diagnostic questions','partial practice questions');
+    const omitted=m.analysisNote?.droppedTerms?' Unverified glossary terms were omitted.':'';
+    return `Partial learning aids are ready (${readyParts.join(', ')} saved; targeted review practice was omitted after validation failed).${omitted}`;
   }
   if(m.analysisStatus==='partial'){
     return m.glossaryEmpty
@@ -84,7 +95,7 @@ export function masteryMap(c,rows,filters){
 export function readinessView(rows,history,courseName=''){
   const r=readiness(rows);
   const m=metrics(history);
-  return `<section class="surface block readiness"><h2>Academic Readiness${courseName?` · ${e(courseName)}`:''}</h2><p>${r.assessed} of ${r.total} concepts have assessment evidence. Target-language application demonstrated for ${r.application}; both tracks demonstrated for ${r.independent}.</p><ul class="readiness-list">${[[r.language,'Language Gap'],[r.knowledge,'Knowledge Gap'],[r.dual,'Dual Gap'],[r.insufficient,'Insufficient Evidence']].map(([n,label])=>`<li><strong>${n}</strong> ${label}</li>`).join('')}</ul><details class="details-inline"><summary>Course accuracy &amp; reliance details</summary><p>Target independent accuracy: ${metricPct(m.independent,m.independentN)} (${m.independentCorrect}/${m.independentN}, n=${m.independentN}). Preferred concept accuracy: ${metricPct(m.conceptAccuracy,m.conceptN)} (${m.conceptCorrect}/${m.conceptN}, n=${m.conceptN}).</p><p>Target translation reliance: ${metricPct(m.reliance,m.relianceN)} (${m.assistedFirstN}/${m.relianceN} eligible target first attempts, n=${m.relianceN}). Independent transfer accuracy: ${metricPct(m.transferAccuracy,m.transferN)} (${m.transferCorrect}/${m.transferN}, n=${m.transferN}).</p><p class="muted">Repeated practice: ${m.repeatedN} · Assisted target attempts (all): ${m.assistedTotalN}${m.uncertainN?` · Uncertain writing: ${m.uncertainN}`:''}. These are course-level observations, not a score, certification, or measure of long-term retention.</p></details></section>`;
+  return `<section class="surface block readiness"><h2>Academic Readiness${courseName?` · ${e(courseName)}`:''}</h2><p>${r.assessed} of ${r.total} concepts have assessment evidence. Target-language application demonstrated for ${r.application}; both tracks demonstrated for ${r.independent}.</p><ul class="readiness-list">${[[r.language,'Language Gap'],[r.knowledge,'Knowledge Gap'],[r.dual,'Dual Gap'],[r.insufficient,'Insufficient Evidence']].map(([n,label])=>`<li><strong>${n}</strong> ${label}</li>`).join('')}</ul><details class="details-inline"><summary>Course accuracy &amp; reliance details</summary><p>Unassisted target accuracy: ${metricPct(m.independent,m.independentN)} (${m.independentCorrect}/${m.independentN} eligible). Concept accuracy (preferred): ${metricPct(m.conceptAccuracy,m.conceptN)} (${m.conceptCorrect}/${m.conceptN} eligible).</p><p>Translation reliance: ${metricPct(m.reliance,m.relianceN)} (${m.assistedFirstN}/${m.relianceN} eligible first tries). Independent transfer accuracy: ${metricPct(m.transferAccuracy,m.transferN)} (${m.transferCorrect}/${m.transferN} items).</p><p class="muted">Repeated practice: ${m.repeatedN} · Assisted target attempts (all): ${m.assistedTotalN}${m.uncertainN?` · Uncertain writing: ${m.uncertainN}`:''}. Percentages require at least 2 eligible attempts and reflect course-level evidence, not certification or long-term retention.</p></details></section>`;
 }
 
 export function transferConfig(c,row,selected,written=false,rows=[row],hasBaseline=true){

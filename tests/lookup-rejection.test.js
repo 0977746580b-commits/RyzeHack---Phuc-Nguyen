@@ -44,14 +44,6 @@ const failures=[
   ['lookup_latin_minimum','equivalent','language',{equivalent:'Q'}],
   ['lookup_wrong_script','explanation','language',{explanation:'細胞には遺伝情報があります。'},{...scope,target:'Japanese'}],
   ['lookup_non_english_prose','explanation','language',{explanation:'La liquidité est la capacité de payer les dettes à court terme.'}],
-  ['lookup_related_count','relatedTerms','text',{relatedTerms:['fonds de roulement','trésorerie','créances','compte bancaire','dépend']}],
-  ['lookup_related_duplicate','relatedTerms','grounding',{relatedTerms:['fonds de roulement','FONDS DE ROULEMENT']}],
-  ['lookup_related_too_long','relatedTerms','text',{relatedTerms:['x'.repeat(121)]}],
-  ['lookup_related_required','relatedTerms','text',{relatedTerms:[' ']}],
-  ['lookup_related_untrimmed','relatedTerms','text',{relatedTerms:[' trésorerie']}],
-  ['lookup_related_matches_term','relatedTerms','grounding',{relatedTerms:[term]}],
-  ['lookup_related_not_in_context','relatedTerms','grounding',{relatedTerms:[`passif courant ${answer} ${key}`]}],
-  ['lookup_related_not_in_context','relatedTerms','grounding',{relatedTerms:['tresorerie']}],
 ];
 for(const [ruleId,field,category,patch,request=scope] of failures){
   test(`mock lookup isolates ${ruleId} on ${field} without changing the client error`,async()=>{
@@ -65,6 +57,27 @@ for(const [ruleId,field,category,patch,request=scope] of failures){
     });
   });
 }
+
+test('valid primary lookup strips ungrounded, duplicate, or excess optional relatedTerms without failing',async()=>{
+  const cases=[
+    {relatedTerms:['fonds de roulement','trésorerie','créances','compte bancaire','dépend'],expected:['fonds de roulement','trésorerie','créances','compte bancaire']},
+    {relatedTerms:['fonds de roulement','FONDS DE ROULEMENT'],expected:['fonds de roulement']},
+    {relatedTerms:['x'.repeat(121),'trésorerie'],expected:['trésorerie']},
+    {relatedTerms:[' ',' trésorerie',term,`passif courant ${answer} ${key}`,'tresorerie'],expected:[]},
+    {relatedTerms:[`passif courant ${answer} ${key}`,'fonds de roulement'],expected:['fonds de roulement']},
+  ];
+  for(const {relatedTerms,expected} of cases){
+    const output={...valid,relatedTerms};
+    const {logs,response,calls}=await run({output});
+    assert.equal(calls,1);
+    assert.equal(response.status,200);
+    assert.deepEqual(logs,[]);
+    const parsed=checkedLookup(JSON.parse(response.body),scope,scope.target);
+    assert.deepEqual(parsed.relatedTerms,expected);
+    assert.equal(parsed.equivalent,valid.equivalent);
+    assert.equal(parsed.meaning,valid.meaning);
+  }
+});
 
 test('lookup request reasons cover bad segment, context, term and exact UTF-16 offset before transport',async()=>{
   for(const [patch,rule,field,category] of [
@@ -102,7 +115,7 @@ test('lookup JSON and schema reasons are distinct, and unknown output keys canno
 });
 
 test('lookup diagnostics are opt-in, development only, independent of HTTP errors, and fail silently',async()=>{
-  const output={...valid,relatedTerms:[source+' fabricated']};
+  const output={...valid,meaning:' '};
   const enabled=await run({output});
   for(const params of [{flag:null},{flag:'0'},{flag:'true'},{mode:'production'},{preview:true},{flag:'0',httpFlag:'1'}]){
     const {logs,response}=await run({...params,output});

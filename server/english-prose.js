@@ -17,36 +17,46 @@ const englishSupport = words('is are was were will would can cannot could should
 // These verbs are evidence only when introducing a quote from an unquoted phrase.
 const quoteVerbs = words('reflects denotes describes names labels indicates identifies illustrates represents defines distinguishes');
 const pairedQuotes = /«[^«»\r\n]+»|“[^“”\r\n]+”|„[^„“\r\n]+“|"[^"\r\n]+"|「[^「」\r\n]+」|『[^『』\r\n]+』|(?<![\p{L}\p{M}\p{N}])(?:‘[^‘\r\n]+?’|'[^\r\n]+?')(?![\p{L}\p{M}\p{N}])/gu;
-const tokenize = value => value.match(/\p{L}[\p{L}\p{M}]*/gu) ?? [];
+const vietnameseLetter = /[ĂăĐđĨĩŨũƠơƯưẠ-ỹ]/u;
+const vietnameseSignals = signals[3];
+export const tokenizeProse = value => value.match(/\p{L}[\p{L}\p{M}]*/gu) ?? [];
 
-function hasEnglishFraming(tokens) {
+export function hasEnglishFraming(tokens) {
   return tokens.some(token => englishAnchors.has(token)) || new Set(tokens.filter(token => englishSupport.has(token))).size >= 2;
 }
 
 function hasForeignSignals(tokens) {
-  return signals.some(({anchors, support}) => {
+  if (signals.some(({anchors, support}) => {
     const matches = tokens.filter(token => anchors.has(token) || support.has(token));
     const unique = new Set(matches);
     const anchorCount = [...unique].filter(token => anchors.has(token)).length;
     // At least three different grammatical signals, including two anchors (or
     // four signals including one anchor), occupying at least a fifth of the text.
     return unique.size >= 3 && anchorCount >= 1 && (anchorCount >= 2 || unique.size >= 4) && matches.length * 5 >= tokens.length;
-  });
+  })) return true;
+  const vnDiacritics = tokens.filter(token => vietnameseLetter.test(token));
+  const vnGrammar = tokens.filter(token => vietnameseSignals.anchors.has(token) || vietnameseSignals.support.has(token));
+  return vnDiacritics.length >= 2 && (vnGrammar.length >= 1 || (tokens.length >= 6 && vnDiacritics.length >= 4)) && (vnDiacritics.length + vnGrammar.length) * 3 >= tokens.length;
 }
 
 export function clearlyNonEnglishProse(value) {
   const normalized = value.normalize('NFKC').toLowerCase();
-  const tokens = tokenize(normalized);
-  if (tokens.length < 6) return false;
+  const tokens = tokenizeProse(normalized);
+  if (tokens.length < 4) return false;
+  if (tokens.length < 6) {
+    const vnDiacritics = tokens.filter(token => vietnameseLetter.test(token));
+    const vnGrammar = tokens.filter(token => vietnameseSignals.anchors.has(token) || vietnameseSignals.support.has(token));
+    return !hasEnglishFraming(tokens) && vnDiacritics.length >= 2 && vnGrammar.length >= 1;
+  }
   const outside = normalized.split(pairedQuotes);
-  const frame = outside.flatMap(tokenize);
+  const frame = outside.flatMap(tokenizeProse);
   // No paired quotes, or the field is itself a quotation: assess the full text.
   if (outside.length === 1 || !frame.length) return !hasEnglishFraming(tokens) && hasForeignSignals(tokens);
   if (frame.length >= 3) {
     if (hasEnglishFraming(frame)) return false;
     if (hasForeignSignals(frame)) return true;
     const introducesQuote = outside.slice(0, -1).some(piece => {
-      const wordsBefore = tokenize(piece);
+      const wordsBefore = tokenizeProse(piece);
       return wordsBefore.length >= 3 && /[\p{L}\p{M}]\s*$/u.test(piece) && quoteVerbs.has(wordsBefore.at(-1));
     });
     if (introducesQuote) return false;

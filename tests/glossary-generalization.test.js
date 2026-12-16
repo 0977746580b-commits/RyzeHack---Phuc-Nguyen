@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStudyHandler } from '../server/study.js';
+import { inspectGlossary } from '../server/glossary-contract.js';
 import { buildLookupOccurrenceAnchor, validateStudyOutput } from '../server/study-contract.js';
 import { termExcerpt } from '../shared/glossary-text.js';
 import { checkedLookup, lookupContext } from '../src/glossary.js';
@@ -113,9 +114,12 @@ test('ambiguous and insufficient evidence: unresolved sense is accepted, blank r
 test('lookup rejects fabricated vocabulary, spoofed source fields and wholly non-Latin answers', async () => {
   const fixture = cases[1], {at,payload} = build(fixture), request = payload(at(0,0));
   const output = outputOf(fixture);
+  for (const [badTerms, expectedRelated] of [[['干细胞'], []], [[fixture.term], []], [['干细胞', '遗传信息'], ['遗传信息']]]) {
+    const recovered = await mock({...output, relatedTerms: badTerms})(post(request));
+    assert.equal(recovered.status, 200);
+    assert.deepEqual((await recovered.json()).relatedTerms, expectedRelated);
+  }
   for (const [bad,code] of [
-    [{...output,relatedTerms:['干细胞']},'output_validation'],
-    [{...output,relatedTerms:[fixture.term]},'output_validation'],
     [{...output,originalContext:'Fabricated excerpt'},'output_schema'],
     [{...output,explanation:'这段文字说明不同细胞有不同功能。'},'output_validation'],
   ]) {
@@ -314,24 +318,27 @@ test('G1–G4 regression: concise English equivalent, G2 verbatim relatedTerms g
   assert.equal(g2Ok.status, 200);
   assert.deepEqual(checkedLookup(await g2Ok.json(), g2Req, 'English').relatedTerms, g2Valid.relatedTerms);
 
-  for (const [badTerms, expectedRule] of [
-    [['Base case'], 'lookup_related_not_in_context'],
-    [['depth-first tree traversal'], 'lookup_related_not_in_context'],
-    [['call stack'], 'lookup_related_not_in_context'],
-    [[' stack frame'], 'lookup_related_untrimmed'],
-    [['recursion'], 'lookup_related_matches_term'],
-    [['Recursion'], 'lookup_related_matches_term'],
-    [['base case', 'Base case'], 'lookup_related_duplicate'],
-    [['stack frame', 'stack frame'], 'lookup_related_duplicate'],
-    [['base case', 'well-founded measure', 'stack frame', 'depth-first traversal', 'child subtrees'], 'lookup_related_count'],
+  for (const [badTerms, expectedRule, recoveredTerms] of [
+    [['Base case'], 'lookup_related_not_in_context', []],
+    [['depth-first tree traversal'], 'lookup_related_not_in_context', []],
+    [['call stack'], 'lookup_related_not_in_context', []],
+    [[' stack frame'], 'lookup_related_untrimmed', []],
+    [['recursion'], 'lookup_related_matches_term', []],
+    [['Recursion'], 'lookup_related_matches_term', []],
+    [['base case', 'Base case'], 'lookup_related_duplicate', ['base case']],
+    [['stack frame', 'stack frame'], 'lookup_related_duplicate', ['stack frame']],
+    [['base case', 'well-founded measure', 'stack frame', 'depth-first traversal', 'child subtrees'], 'lookup_related_count', ['base case', 'well-founded measure', 'stack frame', 'depth-first traversal']],
   ]) {
     const candidate = {...g2Valid, relatedTerms: badTerms};
+    const directVerdict = inspectGlossary(candidate, g2Req, () => false);
+    assert.equal(directVerdict.ok, false, JSON.stringify(badTerms));
+    assert.equal(directVerdict.diagnostic.ruleId, expectedRule, JSON.stringify(badTerms));
     const verdict = validateStudyOutput(JSON.stringify(candidate), g2Req);
-    assert.equal(verdict.ok, false, JSON.stringify(badTerms));
-    assert.equal(verdict.diagnostic.ruleId, expectedRule, JSON.stringify(badTerms));
+    assert.equal(verdict.ok, true, JSON.stringify(badTerms));
+    assert.deepEqual(verdict.data.relatedTerms, recoveredTerms, JSON.stringify(badTerms));
     const res = await mock(candidate)(post(g2Req));
-    assert.equal(res.status, 502);
-    assert.equal((await res.json()).code, 'output_validation');
+    assert.equal(res.status, 200);
+    assert.deepEqual(checkedLookup(await res.json(), g2Req, 'English').relatedTerms, recoveredTerms);
   }
 
   const g3 = {

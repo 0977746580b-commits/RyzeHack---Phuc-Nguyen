@@ -66,23 +66,38 @@ export function rawSections(material) {
   return sourceChunks(material).map((part,i)=>({id:id(),materialId:material.id,title:`${material.title} (${i+1})`,ref:part[0].ref,paragraphs:part.map(p=>({...p,translation:''}))}));
 }
 // Independent from course/backup versions. Bump when the server's analysis contract changes.
-export const ANALYSIS_CACHE_VERSION='analysis-v4';
+export const ANALYSIS_CACHE_VERSION='analysis-v5';
 export const MAX_ANALYSIS_CACHE_ENTRIES=24;
 const DIAGNOSTIC_COUNTS={'preferred-concept':2,'target-terminology':1,'target-comprehension':1,'target-application':1};
 const PRACTICE_EVIDENCE={terminology:'target-terminology',reading:'target-comprehension',instructions:'target-comprehension',independent:'target-application',review:null};
+const REQUIRED_PRACTICE_MODES=['terminology','reading','instructions','independent'];
 const GROQ_OP_OUTPUT_CAPS={analyze_core:2600,analyze_practice:3000,questions:3000};
 const strings=(value,...keys)=>value&&keys.every(key=>typeof value[key]==='string');
 const filled=(value,...keys)=>value&&keys.every(key=>typeof value[key]==='string'&&value[key].trim().length>0);
 const list=(value,check)=>Array.isArray(value)&&value.every(check);
 const normChoice=v=>v.normalize('NFKC').trim().replace(/\s+/gu,' ').toLowerCase();
 const distinctValues=values=>new Set(values).size===values.length;
+const countSentences=v=>{
+  const s=v.normalize('NFKC').trim();
+  if(!s)return 0;
+  const parts=s.split(/[.!?。！？]+(?:\s+|$)/u).map(p=>p.trim()).filter(p=>/\p{L}/u.test(p));
+  return parts.length||(/\p{L}/u.test(s)?1:0);
+};
+const proseWords=v=>(v.normalize('NFKC').match(/\p{L}[\p{L}\p{M}]*/gu)??[]).length;
 
 // The server checks the full contract. Locally check the shape and links needed to safely
 // apply a persisted stage without importing the server's schemas into the browser.
-export function usableCore(data,source){
-  if(!data||!list(data.translations,t=>strings(t,'title','translation','uncertainty'))||data.translations.length!==source.length||
+export function usableCore(data,source,course=null){
+  if(!data||!list(data.translations,t=>filled(t,'title','translation')&&strings(t,'uncertainty')&&t.title.length<=200&&t.translation.length<=15000&&t.uncertainty.length<=500)||data.translations.length!==source.length||
     !list(data.objectives,value=>typeof value==='string')||!list(data.terms,t=>strings(t,'id','original','translation','definition','example','ref'))||
     !list(data.concepts,c=>strings(c,'id','title','preferredTitle','targetTitle','definition')))return false;
+  if(course&&normChoice(course.preferred)!==normChoice(course.target)){
+    for(const [i,t] of data.translations.entries()){
+      const orig=source[i]?.original??'';
+      if(proseWords(orig)>=3&&normChoice(t.translation)===normChoice(orig))return false;
+      if(countSentences(orig)>=2&&normChoice(t.translation)===normChoice(t.title))return false;
+    }
+  }
   const terms=new Set(data.terms.map(t=>t.id)),concepts=new Set(data.concepts.map(c=>c.id)),refs=new Set(source.map(p=>p.ref));
   return terms.size===data.terms.length&&concepts.size===data.concepts.length&&concepts.size>0&&
     data.terms.every(t=>t.original&&source.some(p=>p.ref===t.ref&&p.original.includes(t.original)))&&
@@ -125,8 +140,13 @@ export function usableQuestionBatch(data,core,source,expected={}){
     return true;
   }
   if(expected.mode==='practice'){
-    if(qs.length!==5)return false;
-    return Object.entries(PRACTICE_EVIDENCE).every(([mode,type])=>qs.filter(q=>q.mode===mode&&(q.evidenceType??null)===type).length===1)&&
+    const isPartial=data.completeness==='partial'||data.degradation?.status==='partial';
+    const hasCoreModes=REQUIRED_PRACTICE_MODES.every(mode=>qs.filter(q=>q.mode===mode&&(q.evidenceType??null)===PRACTICE_EVIDENCE[mode]).length===1);
+    const reviewCount=qs.filter(q=>q.mode==='review'&&(q.evidenceType??null)===null).length;
+    const onlyAllowedModes=qs.every(q=>Object.hasOwn(PRACTICE_EVIDENCE,q.mode)&&(q.evidenceType??null)===PRACTICE_EVIDENCE[q.mode]);
+    const validFull=qs.length===5&&reviewCount===1;
+    const validPartial=isPartial&&qs.length>=4&&qs.length<=5&&reviewCount<=1&&onlyAllowedModes;
+    return hasCoreModes&&(validFull||validPartial)&&
       (terms.size===0||qs.find(q=>q.mode==='terminology').assessedTermIds.length>0);
   }
   if(expected.mode){
@@ -220,8 +240,12 @@ export async function analyzeMaterial(c,material,onProgress=()=>{},{wait=pause,n
   let emptyGlossaryChunks=0;
   let missingDiagnosticChunks=0;
   let missingPracticeChunks=0;
+  let incompletePracticeChunks=0;
+  let droppedPracticeQuestions=0;
   const droppedReasons=new Set();
   const stageValidationReasons=new Set();
+  const practiceDegradedReasons=new Set();
+  const incompletePracticeModes=new Set();
   const minCacheLimit=Math.max(MAX_ANALYSIS_CACHE_ENTRIES,groups.length*3);
   const activeCacheKeys=new Set();
   const estimatePayloadTokens=nextPayload=>estimateStudyRequestTokenBreakdown({
@@ -366,13 +390,13 @@ export async function analyzeMaterial(c,material,onProgress=()=>{},{wait=pause,n
     const coreKey=JSON.stringify([ANALYSIS_CACHE_VERSION,'core',material.title,c.subject,c.preferred,c.target,source]);
     activeCacheKeys.add(coreKey);
     const cachedCore=cacheEntries(material).find(x=>x?.key===coreKey)?.result;
-    const coreHit=usableCore(cachedCore,source);
+    const coreHit=usableCore(cachedCore,source,c);
     let core=cachedCore;
     if(!coreHit){
       onProgress(i+1,groups.length,'core');
       const res=await runRequest(i+1,{operation:'analyze_core',source});
       core=res.data;
-      if(!usableCore(core,source))throw new Error('The study server did not return usable learning aids for this excerpt. Try again.');
+      if(!usableCore(core,source,c))throw new Error('The study server did not return usable learning aids for this excerpt. Try again.');
       writeCache(material,coreKey,core,minCacheLimit,activeCacheKeys);
     }
     if(core.completeness==='partial'||core.degradation?.status==='partial'||(core.degradation?.discardedTerms??0)>0){
@@ -414,7 +438,7 @@ export async function analyzeMaterial(c,material,onProgress=()=>{},{wait=pause,n
     const practiceKey=JSON.stringify([ANALYSIS_CACHE_VERSION,'analyze_practice',material.title,c.subject,c.preferred,c.target,practiceSource,coreFingerprint]);
     activeCacheKeys.add(practiceKey);
     const cachedPractice=cacheEntries(material).find(x=>x?.key===practiceKey)?.result;
-    const practiceHit=usableQuestionBatch(cachedPractice,core,source,{mode:'practice'});
+    const practiceHit=usableQuestionBatch(cachedPractice,core,source,{mode:'practice'})&&cachedPractice.completeness!=='partial'&&cachedPractice.degradation?.status!=='partial';
     let practiceData=practiceHit?cachedPractice:null;
     if(!practiceHit){
       onProgress(i+1,groups.length,'practice');
@@ -422,7 +446,15 @@ export async function analyzeMaterial(c,material,onProgress=()=>{},{wait=pause,n
         const res=await runRequest(i+1,{operation:'analyze_practice',source:practiceSource,terms:practiceTerms,concepts:practiceConcepts,avoid});
         practiceData=res.data;
         if(!usableQuestionBatch(practiceData,core,source,{mode:'practice'}))throw new Error('The study server did not return usable learning aids (practice questions) for this excerpt. Try again.');
-        writeCache(material,practiceKey,practiceData,minCacheLimit,activeCacheKeys);
+        const isPartialPractice=practiceData.completeness==='partial'||practiceData.degradation?.status==='partial';
+        if(isPartialPractice){
+          incompletePracticeChunks++;
+          droppedPracticeQuestions+=Number(practiceData.degradation?.discardedQuestions||0);
+          for(const r of practiceData.degradation?.reasons??[])practiceDegradedReasons.add(r);
+          for(const m of practiceData.degradation?.missingModes??[])incompletePracticeModes.add(m);
+        }else{
+          writeCache(material,practiceKey,practiceData,minCacheLimit,activeCacheKeys);
+        }
       }catch(err){
         if(!isStageValidationError(err))throw err;
         practiceData=null;
@@ -454,8 +486,9 @@ export async function analyzeMaterial(c,material,onProgress=()=>{},{wait=pause,n
   const tail=materialPacing.get(material);
   if(tail&&(tail.until||0)<=now()&&!tail.policyBlocked)materialPacing.delete(material);
   const hasMissingStages=missingDiagnosticChunks>0||missingPracticeChunks>0;
-  result.completeness=partialChunks>0||hasMissingStages?'partial':'complete';
-  if(partialChunks>0||emptyGlossaryChunks>0||hasMissingStages){
+  const hasIncompletePractice=incompletePracticeChunks>0;
+  result.completeness=partialChunks>0||hasMissingStages||hasIncompletePractice?'partial':'complete';
+  if(partialChunks>0||emptyGlossaryChunks>0||hasMissingStages||hasIncompletePractice){
     result.analysisMeta={
       completeness:result.completeness,
       droppedTerms,
@@ -468,6 +501,14 @@ export async function analyzeMaterial(c,material,onProgress=()=>{},{wait=pause,n
           diagnostic:missingDiagnosticChunks,
           practice:missingPracticeChunks,
           reasons:[...stageValidationReasons],
+        },
+      }:{}),
+      ...(hasIncompletePractice?{
+        incompletePractice:{
+          chunks:incompletePracticeChunks,
+          droppedQuestions:droppedPracticeQuestions,
+          missingModes:[...incompletePracticeModes],
+          reasons:[...practiceDegradedReasons],
         },
       }:{}),
     };
@@ -609,8 +650,10 @@ export function applyMaterialAnalysis(course,material,result){
   course.objectives=[...new Set([...(course.objectives||[]),...(result.objectives||[])])];
   const droppedTerms=result?.analysisMeta?.droppedTerms??0;
   const missing=result?.analysisMeta?.missingStages;
+  const incompletePractice=result?.analysisMeta?.incompletePractice;
   const hasMissingStages=Boolean((missing?.diagnostic??0)>0||(missing?.practice??0)>0);
-  const isPartial=result?.completeness==='partial'||droppedTerms>0||hasMissingStages;
+  const hasIncompletePractice=Boolean((incompletePractice?.chunks??0)>0);
+  const isPartial=result?.completeness==='partial'||droppedTerms>0||hasMissingStages||hasIncompletePractice;
   material.analysisStatus=isPartial?'partial':'complete';
   if(droppedTerms>0){
     material.analysisNote={
@@ -633,9 +676,20 @@ export function applyMaterialAnalysis(course,material,result){
   }else{
     delete material.missingStages;
   }
-  material.glossaryEmpty=(result.terms?.length??0)===0;
+  if(hasIncompletePractice){
+    material.incompletePractice={
+      chunks:incompletePractice.chunks,
+      droppedQuestions:incompletePractice.droppedQuestions??0,
+      missingModes:[...(incompletePractice.missingModes??[])],
+      reasons:[...(incompletePractice.reasons??[])],
+    };
+  }else{
+    delete material.incompletePractice;
+  }
+  const hasTerms=(result.terms?.length??0)>0||course.terms.some(t=>t.materialId===material.id);
+  material.glossaryEmpty=!hasTerms;
   material.processed=true;
-  if(!hasMissingStages)delete material.analysisCache;
+  if(!hasMissingStages&&!hasIncompletePractice)delete material.analysisCache;
   return course;
 }
 

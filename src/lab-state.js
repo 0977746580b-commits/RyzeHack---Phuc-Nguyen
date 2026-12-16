@@ -18,7 +18,7 @@ export function blankCourseLab() {
   return {
     stage: 'diagnose',
     conceptId: '',
-    practiceMode: 'review',
+    practiceMode: 'auto',
     transferMode: 'application',
     transferWritten: false,
     runs: { diagnose: null, learn: null, transfer: null },
@@ -71,6 +71,13 @@ export function clearLabRun(lab, courseId, stage = null) {
   const entry = ensureCourseLab(lab, courseId);
   const targetStage = stage && LAB_STAGES.includes(stage) ? stage : entry.stage;
   entry.runs[targetStage] = null;
+}
+
+export function clearDoneLabRun(lab, courseId, stage = null) {
+  const run = activeLabRun(lab, courseId, stage);
+  if (!run?.done) return false;
+  clearLabRun(lab, courseId, stage);
+  return true;
 }
 
 export function clearCourseLab(lab, courseId) {
