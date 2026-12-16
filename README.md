@@ -4,9 +4,9 @@
 
 Imagine studying economics abroad. You can explain opportunity cost in English, but when you see 機会費用 on a Japanese exam, you get stuck.
 
-acadelingo checks subject knowledge and language skills separately. It uses your answers to decide which terms still need a translation and when you're ready to apply the idea on your own.
+Acadelingo checks subject knowledge and language skills separately. It uses your answers to decide which terms still need a translation and when you're ready to apply the idea on your own.
 
-[Try acadelingo](#try-the-guided-demo) · [Run locally](#run-locally) · [Technical reference](#technical-reference)
+[Try Acadelingo](#try-the-guided-demo) · [Run locally](#run-locally) · [Technical reference](#technical-reference)
 
 ## Try the guided demo
 
