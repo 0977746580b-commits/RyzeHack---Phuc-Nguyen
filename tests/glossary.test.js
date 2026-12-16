@@ -46,11 +46,14 @@ test('lookup requires valid consent and the exact occurrence, allows public requ
   assert.deepEqual(await response.json(),modelResult(input));
 });
 
-test('lookup rejects fabricated fields and related terms, screens obvious wrong script, and accepts stated ambiguity',async()=>{
-  for(const [value,expected] of [[{...output,sourceRef:'Page 99'},'output_schema'],[{...output,relatedTerms:['存在しない語']},'output_validation'],[{...output,meaning:'オーブンでパンを焼くための道具です。'},'output_validation']]){
+test('lookup rejects fabricated primary fields, recovers valid lookup with ungrounded related terms, screens obvious wrong script, and accepts stated ambiguity',async()=>{
+  for(const [value,expected] of [[{...output,sourceRef:'Page 99'},'output_schema'],[{...output,meaning:' '},'output_validation'],[{...output,meaning:'オーブンでパンを焼くための道具です。'},'output_validation']]){
     const res=await createStudyHandler(env,async()=>envelope(value))(post(input));
     assert.equal(res.status,502);assert.equal((await res.json()).code,expected);
   }
+  const recovered=await createStudyHandler(env,async()=>envelope({...output,relatedTerms:['存在しない語','オーブン']}))(post(input));
+  assert.equal(recovered.status,200);
+  assert.deepEqual(await recovered.json(),modelResult(input,{...output,relatedTerms:['オーブン']}));
   const ambiguous={...output,equivalent:'',sense:'ambiguous',meaning:'The paragraph does not resolve the sense.',relatedTerms:[]};
   assert.deepEqual(await (await createStudyHandler(env,async()=>envelope(ambiguous))(post(input))).json(),modelResult(input,ambiguous));
   assert.throws(()=>checkedLookup({...modelResult(input),originalContext:'Fabricated source'},input,base.target),/usable definition/);
@@ -219,7 +222,7 @@ test('Groq-style errors and incomplete responses remain distinct and never fall 
     [{error:{type:'rate_limit_error',message:privateText}},429,429,'provider_rate_limit'],
     [{status:'incomplete',incomplete_details:null,output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(output)}]}]},200,502,'provider_incomplete'],
     [{status:'failed',error:{message:privateText}},200,502,'provider_incomplete'],
-    [{status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({...output,relatedTerms:['Not in excerpt']})}]}]},200,502,'output_validation'],
+    [{status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({...output,meaning:'   '})}]}]},200,502,'output_validation'],
   ]){
     const seen=[];
     const resp=await createStudyHandler(config,async url=>{seen.push(url);return Response.json(body,{status:http});})(post(input));
@@ -267,9 +270,14 @@ test('L1a lookup instructions enforce economic precision, concept filtering, and
     assert.ok(checkedLookup(body,l1aRequest,'Japanese'));
   }
 
+  for(const [rawTerms,expectedTerms] of [[['埋没費用'],[]],[['機会費用'],[]],[['追加費用','埋没費用','追加費用'],['追加費用']]]){
+    const recovered=await createStudyHandler(groqConfig,async()=>envelope({...l1aRefined,relatedTerms:rawTerms}))(post(l1aRequest));
+    assert.equal(recovered.status,200);
+    const body=await recovered.json();
+    assert.deepEqual(body.relatedTerms,expectedTerms);
+    assert.equal(body.equivalent,l1aRefined.equivalent);
+  }
   for(const [bad,code] of [
-    [{...l1aRefined,relatedTerms:['埋没費用']},'output_validation'],
-    [{...l1aRefined,relatedTerms:['機会費用']},'output_validation'],
     [{...l1aRefined,explanation:'機会費用とは次に有利な選択肢を諦めることで失われる純利益です。'},'output_validation'],
   ]){
     const rejected=await createStudyHandler(groqConfig,async()=>envelope(bad))(post(l1aRequest));

@@ -92,19 +92,19 @@ test('lookup-probe constructs Variants A, B, and C with exact original lookup sc
 test('lookup-probe records sanitized status, token usage, latency, schema validation, and grounding without leaking secrets or raw text', async () => {
   const secretKey = 'gsk_secret_probe_value_must_never_leak';
   const failedGen = '{"equivalent":"collision","meaning":"secret leakage text"}';
-  const badRelatedPayload = {
+  const badLanguagePayload = {
     equivalent: 'collision',
     meaning: 'Interaction between two colliding bodies.',
-    explanation: 'Momentum is conserved in elastic collisions.',
+    explanation: 'Trong cơ học cổ điển, động lượng được bảo toàn trong va chạm.',
     sense: 'academic',
-    relatedTerms: ['invented term not in excerpt'],
+    relatedTerms: ['động lượng'],
   };
-  const validPayload = {
+  const validWithBadRelatedPayload = {
     equivalent: 'collision',
     meaning: 'Interaction between two colliding bodies.',
     explanation: 'Both total momentum and kinetic energy are conserved in an elastic collision.',
     sense: 'academic',
-    relatedTerms: ['động lượng', 'động năng'],
+    relatedTerms: ['động lượng', 'invented term not in excerpt', 'động năng'],
   };
 
   let tick = 1000;
@@ -141,13 +141,13 @@ test('lookup-probe records sanitized status, token usage, latency, schema valida
         assert.match(url, /\/responses$/);
         return Response.json({
           status: 'completed',
-          output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(badRelatedPayload) }] }],
+          output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(badLanguagePayload) }] }],
           usage: { input_tokens: 410, output_tokens: 210, output_tokens_details: { reasoning_tokens: 80 }, total_tokens: 620 },
         }, { status: 200, headers: rateHeaders });
       }
       assert.match(url, /\/chat\/completions$/);
       return Response.json({
-        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(validPayload) } }],
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(validWithBadRelatedPayload) } }],
         usage: { prompt_tokens: 415, completion_tokens: 180, completion_tokens_details: { reasoning_tokens: 60 }, total_tokens: 595 },
       }, { status: 200, headers: rateHeaders });
     },
@@ -166,13 +166,13 @@ test('lookup-probe records sanitized status, token usage, latency, schema valida
 
   assert.equal(resB.httpStatus, 200);
   assert.equal(resB.diagnostic.failureStage, 'output_validation');
-  assert.equal(resB.diagnostic.validationCode, 'lookup_ungrounded_related');
+  assert.equal(resB.diagnostic.validationCode, 'lookup_language');
   assert.equal(resB.schemaValidation.ok, false);
-  assert.equal(resB.schemaValidation.code, 'lookup_ungrounded_related');
+  assert.equal(resB.schemaValidation.code, 'lookup_language');
   assert.equal(resB.academicGrounding.passedSchema, true);
   assert.equal(resB.academicGrounding.passedGrounding, false);
-  assert.equal(resB.academicGrounding.ruleId, 'lookup_related_not_in_context');
-  assert.equal(resB.academicGrounding.category, 'grounding');
+  assert.equal(resB.academicGrounding.ruleId, 'lookup_non_english_prose');
+  assert.equal(resB.academicGrounding.category, 'language');
 
   assert.equal(resC.httpStatus, 200);
   assert.equal(resC.diagnostic.providerStatus, 'completed');
