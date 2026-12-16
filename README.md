@@ -1,4 +1,4 @@
-# acadelingo
+# Acadelingo
 
 **Is it the concept or the language?**
 
